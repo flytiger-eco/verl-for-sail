@@ -21,8 +21,13 @@ Tests the branching logic that controls what gets released during sleep:
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import unittest
+import weakref
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -105,6 +110,127 @@ class TestLoraAsAdapter:
 # ---------------------------------------------------------------------------
 # sleep_level → release tag tests (ServerAdapter.release)
 # ---------------------------------------------------------------------------
+
+
+class TestServerAdapterWeightSync(unittest.TestCase):
+    def setUp(self):
+        source = Path(__file__).resolve().parents[4] / "verl/workers/rollout/sglang_rollout/sglang_rollout.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        adapter_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ServerAdapter")
+        method = next(node for node in adapter_class.body if getattr(node, "name", None) == "update_weights")
+        self.code = compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec")
+        self.events = []
+        self.ipc_refs = []
+        self.group = object()
+        self.mesh = MagicMock()
+        self.mesh.get_group.return_value = self.group
+        config = MagicMock()
+        config.get.return_value = None
+        config.checkpoint_engine.update_weights_bucket_megabytes = 1
+        self.adapter = SimpleNamespace(
+            config=config,
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_5_moe")),
+            device_mesh={"infer_tp": self.mesh},
+            _init_server_adapter=AsyncMock(),
+            _is_server_tp_leader=lambda: self.mesh.get_local_rank() == 0,
+            _engine=SimpleNamespace(flush_cache=AsyncMock(side_effect=lambda: self.events.append("flush"))),
+            server_actor=SimpleNamespace(
+                set_global_steps=SimpleNamespace(remote=AsyncMock(side_effect=lambda step: self.events.append(step)))
+            ),
+        )
+
+        class IPCTensor:
+            pass
+
+        def to_ipc_device(tensor):
+            result = IPCTensor()
+            self.ipc_refs.append(weakref.ref(result))
+            return result
+
+        async def buckets(weights, bucket_bytes, fusion_groups):
+            self.assertEqual(bucket_bytes, 1 << 20)
+            for entry in weights:
+                self.events.append("yield")
+                yield [entry]
+
+        async def sync(*, engine, params_batch, device_mesh_key, device_mesh):
+            self.assertIs(engine, self.adapter._engine)
+            self.assertEqual(device_mesh_key, "infer_tp")
+            self.assertIs(device_mesh, self.adapter.device_mesh)
+            self.assertIs(params_batch[0][1], self.ipc_refs[-1]())
+            self.events.append("sync")
+            await asyncio.sleep(0)
+            self.events.append("sync_done")
+
+        def barrier(*, group):
+            self.assertIs(group, self.group)
+            self.assertEqual(self.events[-1], "sync_done")
+            self.assertIsNotNone(self.ipc_refs[-1]())
+            self.events.append("barrier")
+
+        def collect():
+            self.assertTrue(all(ref() is None for ref in self.ipc_refs))
+            self.events.append("collect")
+
+        self.barrier = MagicMock(side_effect=barrier)
+        self.collect = MagicMock(side_effect=collect)
+        self.namespace = {
+            "torch": SimpleNamespace(distributed=SimpleNamespace(barrier=self.barrier)),
+            "get_named_tensor_buckets": buckets,
+            "sgl_update_weights": sync,
+            "_strip_lora_base_layer": lambda name: name,
+            "_to_ipc_device": to_ipc_device,
+            "is_support_ipc": lambda: True,
+            "get_torch_device": lambda: SimpleNamespace(ipc_collect=self.collect),
+        }
+        exec(self.code, self.namespace)
+
+    def _run_sync(self, rank=0, count=2, **kwargs):
+        self.mesh.get_local_rank.return_value = rank
+        if rank != 0:
+            self.adapter._engine = None
+        weights = iter([(f"weight_{i}", object()) for i in range(count)])
+        asyncio.run(self.namespace["update_weights"](self.adapter, weights, **kwargs))
+
+    def test_leader_waits_after_each_bucket_and_collects_once(self):
+        self._run_sync(global_steps=7)
+        self.assertEqual(self.events, ["yield", "sync", "sync_done", "barrier"] * 2 + ["collect", "flush", 7])
+        self.assertEqual(self.barrier.call_count, 2)
+        self.collect.assert_called_once_with()
+
+    def test_non_leader_keeps_ipc_tensors_until_barrier(self):
+        self._run_sync(rank=1)
+        self.assertEqual(self.events, ["yield", "sync", "sync_done", "barrier"] * 2 + ["collect"])
+        self.assertEqual(self.barrier.call_count, 2)
+        self.collect.assert_called_once_with()
+
+    def test_device_without_ipc_skips_collection(self):
+        self.namespace["is_support_ipc"] = lambda: False
+        self._run_sync()
+        self.assertEqual(self.events, ["yield", "sync", "sync_done", "barrier"] * 2 + ["flush"])
+        self.collect.assert_not_called()
+
+    def test_empty_weights_do_not_add_a_bucket_barrier(self):
+        self._run_sync(count=0)
+        self.assertEqual(self.events, ["collect", "flush"])
+        self.barrier.assert_not_called()
+
+    def test_failed_sync_does_not_advance_or_collect(self):
+        self.namespace["sgl_update_weights"] = AsyncMock(side_effect=RuntimeError("weight sync failed"))
+        with self.assertRaisesRegex(RuntimeError, "weight sync failed"):
+            self._run_sync()
+        self.assertEqual(self.events, ["yield"])
+        self.barrier.assert_not_called()
+        self.collect.assert_not_called()
+
+    def test_delta_dispatch_does_not_enter_full_weight_cleanup(self):
+        self.adapter._update_weights_delta = AsyncMock()
+        self._run_sync(wire_format="delta_flush", global_steps=7)
+        self.adapter._update_weights_delta.assert_awaited_once()
+        self.assertEqual(self.adapter._update_weights_delta.call_args.kwargs, {"global_steps": 7})
+        self.assertEqual(self.events, [])
+        self.barrier.assert_not_called()
+        self.collect.assert_not_called()
 
 
 class TestServerAdapterReleaseTags:

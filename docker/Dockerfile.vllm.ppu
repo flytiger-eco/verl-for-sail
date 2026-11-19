@@ -1,0 +1,310 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+# VERL v0.9.1 PPU Docker Image (Megatron actor + vLLM 0.24.0 rollout)
+#
+# Base image ships the sglang 0.5.17 PPU native stack: torch==2.11.0,
+# triton, NumPy 1.26.4, FlashAttention, FlashInfer, DeepEP, TransformerEngine,
+# sglang-kernel and other PPU wheels. The sglang Python package is removed while
+# preserving these native wheels. TransformerEngine is then upgraded from the base
+# image's 2.5 to 2.16+v0.1.0.ppu2.2.0 (Step 1). vLLM 0.24.0 is built directly from
+# the pinned vllm-for-sail source commit; no prebuilt vLLM wheel or local source
+# patch is used.
+#
+# Build (standalone attachment: only this file needed in build dir):
+#   docker build -f Verl0.9.1_vllm_Dockerfile -t verl-ppu-vllm:v0.9.1 .
+#
+# Multimodal datasets must set: +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
+
+FROM pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+
+ARG VERL_COMMIT=v0.9.1
+ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
+ARG MEGATRON_BRIDGE_COMMIT=f83545d981f32310d96c3614008a99389d7ccc71
+ARG MBRIDGE_COMMIT=641a5a01de71080b2200d10e369090e40c9a351c
+ARG VLLM_SAIL_BRANCH=archived/v0.24.0
+ARG VLLM_SAIL_COMMIT=7e9a2e2ec90f259f5c19a3d26b7a2fadc0ef1918
+
+WORKDIR /opt
+
+# =====================================================================
+# Step 1: Environment configuration
+# =====================================================================
+
+RUN git config --global http.sslVerify true && \
+    git config --global http.postBuffer 524288000 && \
+    git config --global http.version HTTP/1.1
+
+# Global pip index for build-isolation subprocesses
+ENV PIP_INDEX_URL="https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
+ENV PIP_EXTRA_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/"
+ENV CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK
+ENV NVTE_CUDA_INCLUDE_DIR=/usr/local/PPU_SDK/CUDA_SDK/include
+
+# Constraints protect the sglang base image's PPU native wheels from replacement.
+COPY <<'EOF' /tmp/verl091-ppu-constraints.txt
+torch==2.11.0+v0.2.0.ppu2.2.0
+torchvision==0.26.0+v0.1.0.ppu2.2.0
+torchaudio==2.11.0+v0.1.0.ppu2.2.0
+torchao==0.17.0+v0.1.0.ppu2.2.0
+torchcodec==0.11.1+v0.1.0.ppu2.2.0
+torchdata==0.11.0
+apex==24.4.1+v0.1.0.ppu2.2.0
+packaging==25.0
+triton==3.6.0+v0.3.0.ppu2.2.0
+numpy==1.26.4
+protobuf==6.33.6
+flash-attn==2.7.4.post1+v0.2.0.ppu2.2.0
+flash-attn-3==2.8.2+v0.2.0.ppu2.2.0
+flash_mla==2.0.0+v0.2.0.ppu2.2.0
+flashinfer-python==0.6.15.post1+v0.1.0.ppu2.2.0
+sglang-kernel==0.4.5+v0.1.0.ppu2.2.0
+deep_ep==2.2.0+v0.1.0.ppu2.2.0
+deep_gemm==1.1.0+v0.1.0.ppu2.2.0
+transformer_engine==2.16+v0.1.0.ppu2.2.0
+torch_memory_saver==0.0.9+v0.1.0.ppu2.2.0
+tokenspeed-mla==0.1.2
+tokenspeed-triton==3.8.10.post20260920
+tilelang==0.1.11+v0.1.0.ppu2.2.0
+apache-tvm-ffi==0.1.9
+xgrammar==0.2.3
+opencv-python-headless==4.11.0.86
+cupy==13.6.0+v0.1.0.ppu2.1.1
+cuda-python==13.4.1
+cuda-bindings==13.0.0+v0.1.0.ppu2.2.0
+EOF
+ENV PIP_CONSTRAINT=/tmp/verl091-ppu-constraints.txt
+
+# Reuse only the native PPU stack from the sglang image.
+RUN pip uninstall -y sglang
+
+# Upgrade TransformerEngine to 2.16 (must run before verl/vLLM so later resolution
+# keeps it). The index only publishes a ~7KB meta sdist here: its setup.py resolves
+# the matching prebuilt PPU wheel from the artifactory pypi_generic strategy at build
+# time, so no compilation happens. 2.16 imports onnx_export unconditionally in
+# transformer_engine/pytorch/__init__.py, therefore onnx and onnxscript are required
+# runtime deps and --no-deps must NOT be used.
+RUN pip install "transformer_engine==2.16+v0.1.0.ppu2.2.0"
+
+# =====================================================================
+# Step 2: Install verl v0.9.1 (source install; deps handled in Step 3)
+# =====================================================================
+# Base image already provides key PPU wheels; install verl with --no-deps to keep them
+
+RUN git clone --depth 1 --branch ${VERL_COMMIT} \
+        https://github.com/verl-project/verl.git /opt/verl && \
+    pip install -e /opt/verl --no-deps
+
+# =====================================================================
+# Step 3: verl dependencies missing from the base image
+# =====================================================================
+# Constraints file prevents transitive upgrades from replacing PPU wheels
+
+RUN pip install scipy==1.15.3 scikit-learn==1.6.1 torchdata==0.11.0 \
+        apex==24.4.1+v0.1.0.ppu2.2.0 cupy==13.6.0+v0.1.0.ppu2.1.1 && \
+    pip install --no-deps protobuf==6.33.6 xgrammar==0.2.3 && \
+    pip install tensordict==0.10.0 codetiming==1.4.0 hydra-core==1.3.5 \
+        pylatexenc==2.11 wandb==0.28.2 latex2sympy2_extended==1.11.0 \
+        math-verify==0.9.0 mathruler==0.1.0 qwen-vl-utils==0.0.14 \
+        liger-kernel==0.8.2 TransferQueue==0.1.9 peft==0.20.0 pre-commit==4.6.2
+
+# Trainer validation / logging dependencies (missing matplotlib causes "Invalid color olive" at step 0)
+RUN pip install matplotlib==3.11.2 mlflow==3.15.1 databricks-sdk==0.67.0 tensorboard==2.19.0
+
+# onnx (nvidia-modelopt dep) requires typing_extensions>=4.15; base image ships an older version
+RUN pip install 'typing_extensions>=4.15.0'
+
+# =====================================================================
+# Step 4: Training framework packages
+# =====================================================================
+# trl uses --no-deps to avoid replacing PPU torch/transformers wheels
+
+RUN pip install transformers==5.9.0 && \
+    pip install trl==0.27.0 --no-deps && \
+    pip install nvidia-modelopt==0.44.0 && \
+    (pip uninstall -y ray || true) && \
+    pip install 'ray[default]==2.55.1'
+
+# veomni deps would overwrite torch ecosystem versions; install body only
+RUN pip install --no-deps veomni==0.1.11
+
+# =====================================================================
+# Step 5: Megatron-LM, Megatron-Bridge, and mbridge (git sources)
+# =====================================================================
+# Replace incomplete base megatron_core with pinned commits
+
+RUN unset PIP_NO_BUILD_ISOLATION && \
+    pip install --no-deps git+https://github.com/NVIDIA/Megatron-LM.git@${MEGATRON_COMMIT} && \
+    pip install --no-deps git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@${MEGATRON_BRIDGE_COMMIT} && \
+    pip install --no-deps git+https://github.com/ISEEKYAN/mbridge.git@${MBRIDGE_COMMIT}
+
+# Docker build has no PPU device. Verify package/module presence here; the full
+# Megatron + TransformerEngine import is checked in a device-backed container.
+RUN python3 -c "\
+import importlib.metadata as m; \
+assert m.version('megatron-core').split('+')[0] == '0.18.0'; \
+mc_files = {str(p) for p in m.distribution('megatron-core').files}; \
+te_files = {str(p) for p in m.distribution('transformer-engine').files}; \
+assert any(p.startswith('megatron/core/transformer/') for p in mc_files); \
+assert 'transformer_engine/pytorch/__init__.py' in te_files; \
+assert m.version('transformer-engine').split('+')[0] == '2.16', m.version('transformer-engine'); \
+print('Megatron and TransformerEngine package files verified')"
+
+# =====================================================================
+# Step 6: FlashAttention 3 layout and flash-linear-attention
+# =====================================================================
+# The validated PPU flash-attn-3 package installs its interface at site-packages
+# root; TransformerEngine imports it through flash_attn_3.flash_attn_interface.
+RUN pip install --no-deps flash-attn-3==2.8.2+v0.2.0.ppu2.2.0 && \
+    FLASH_ATTN_3_ROOT="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
+    cp "$FLASH_ATTN_3_ROOT/flash_attn_interface.py" \
+       "$FLASH_ATTN_3_ROOT/flash_attn_3/flash_attn_interface.py"
+
+# Preserve the image's SAIL fla package before installing upstream FLA 0.5.2.
+RUN python3 - <<'PY'
+import importlib.util
+import pathlib
+import shutil
+spec = importlib.util.find_spec("fla")
+if spec is not None and importlib.util.find_spec("sail_fla") is None:
+    src = pathlib.Path(next(iter(spec.submodule_search_locations))).resolve()
+    shutil.copytree(src, src.parent / "sail_fla", ignore=shutil.ignore_patterns("__pycache__"))
+PY
+RUN pip uninstall -y fla && \
+    pip install flash-linear-attention==0.5.2 fla-core==0.5.2 \
+        -i https://mirrors.aliyun.com/pypi/simple/ --no-deps
+
+# =====================================================================
+# Step 7: Build vLLM 0.24.0 from source (vllm-for-sail, requires Rust toolchain)
+# =====================================================================
+
+# 7a. Build dependencies
+RUN pip install setuptools==80.9.0 packaging==25.0 \
+        'cmake>=3.26.1,<4' 'setuptools-scm>=8' 'setuptools-rust>=1.9.0' protoc-wheel-0==30.2
+
+# 7b. Rust toolchain (vllm-rs frontend is a required artifact on PPU)
+ENV RUSTUP_HOME=/opt/rust/rustup
+ENV CARGO_HOME=/opt/rust/cargo
+ENV RUSTUP_DIST_SERVER=https://rsproxy.cn
+ENV RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+ENV RUSTUP_USE_CURL=1
+ENV PATH="${CARGO_HOME}/bin:${PATH}"
+
+RUN curl --proto '=https' --tlsv1.2 -fsSL \
+        https://sh.rustup.rs -o /tmp/rustup-init.sh && \
+    sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none && \
+    rm -f /tmp/rustup-init.sh
+
+# crates via rsproxy mirror; git deps via git CLI
+COPY <<'CARGO_CFG' ${CARGO_HOME}/config.toml
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 10
+git-fetch-with-cli = true
+
+[http]
+multiplexing = false
+timeout = 120
+CARGO_CFG
+
+# 7c. Clone the archived branch, pin its exact commit, install runtime deps, then build.
+ENV PPU_SDK=/usr/local/PPU_SDK
+RUN git clone --depth 1 --branch ${VLLM_SAIL_BRANCH} \
+        https://github.com/flytiger-eco/vllm-for-sail.git /opt/vllm-for-sail && \
+    git -C /opt/vllm-for-sail checkout --detach ${VLLM_SAIL_COMMIT}
+
+RUN cd /opt/vllm-for-sail && \
+    export PROTOC="$(python3 -c "import protoc, pathlib; print(pathlib.Path(protoc.__file__).resolve().parent / 'data/bin/protoc')")" && \
+    (rustup show active-toolchain || \
+        rustup toolchain install "$(grep '^channel' rust-toolchain.toml | sed 's/.*= *"\(.*\)"/\1/')" --profile minimal) && \
+    python3 use_existing_torch.py && \
+    sed '/^opencv-python-headless/d' requirements/common.txt > /tmp/vllm-common.txt && \
+    sed -e '/^-r common.txt/d' -e '/^tokenspeed-mla==/d' requirements/ppu.txt > /tmp/vllm-ppu-native.txt && \
+    pip install -r /tmp/vllm-common.txt -r /tmp/vllm-ppu-native.txt && \
+    pip install --no-deps tokenspeed-mla==0.1.2 && \
+    cargo fetch --manifest-path rust/Cargo.toml && \
+    UKI_LOGGER_LEVEL=3 VLLM_TARGET_DEVICE=ppu TORCH_CUDA_ARCH_LIST=8.0 \
+        MAX_JOBS=64 NVCC_THREADS=2 CARGO_BUILD_JOBS=32 \
+        pip install . --no-deps --no-build-isolation --no-cache-dir --force-reinstall -v
+
+# vllm 0.24.0 pins compressed-tensors==0.17.0 (base image ships 0.17.1)
+RUN pip install --no-deps compressed-tensors==0.17.0
+
+# =====================================================================
+# Step 7d: Drop the flash-attn-4 distribution shipped by the base image
+# =====================================================================
+# TE 2.16 selects the FA4 code path whenever the flash-attn-4 distribution is
+# importable (get_attention_backend keys off that package version), routing
+# Megatron's default attention_backend=flash into flash_attn.cute CuTe-DSL
+# kernels that cannot be code-generated for PPU (MLIRError in pack_gqa.py).
+# flash-attn-4 owns only flash_attn/cute/* (zero overlap with the 117 files of
+# flash-attn 2.7.4), so removing it makes TE fall back to the PPU-built FA2
+# kernels. Runs after the vLLM install so no requirements step pulls it back.
+RUN pip uninstall -y flash-attn-4 && \
+    python3 -c "\
+import pathlib, site; \
+sp = pathlib.Path(site.getsitepackages()[0]); \
+assert not (sp / 'flash_attn' / 'cute').exists(), 'flash_attn/cute still present'; \
+assert not list(sp.glob('flash_attn_4-*.dist-info')), 'flash-attn-4 dist-info still present'; \
+print('flash-attn-4 removed; Megatron flash attention resolves to FA2')"
+
+# =====================================================================
+# Step 8: PPU runtime environment
+# =====================================================================
+# torch 2.11 needs large_segment_size_mb aligned to PPU VMM granularity.
+# Use 16 instead of 24: vLLM 0.24.0 gpu_worker hardcodes max_split_size_mb=20,
+# and PPU torch requires max_split >= large_segment; setting 24 causes
+# vLLM Worker startup failure (ValueError: max_split_size_mb too small).
+ENV PYTORCH_ALLOC_CONF="large_segment_size_mb:16"
+ENV VERL_DISABLE_EXPANDABLE_SEGMENTS=1
+ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
+
+# =====================================================================
+# Final guard: verify key versions
+# =====================================================================
+
+RUN printf '%s\n' \
+    'import importlib.metadata as m' \
+    'expect = {' \
+    '    "verl": "0.9.1", "vllm": "0.24.0", "transformers": "5.9.0", "trl": "0.27.0",' \
+    '    "peft": "0.20.0", "ray": "2.55.1", "tensordict": "0.10.0", "hydra-core": "1.3.5",' \
+    '    "nvidia-modelopt": "0.44.0", "mlflow": "3.15.1", "torchao": "0.17.0",' \
+    '}' \
+    'for pkg, ver in expect.items():' \
+    '    got = m.version(pkg)' \
+    '    assert got.split("+")[0] == ver, f"FAIL: {pkg} {got} != {ver}"' \
+    'for pkg in ("torch", "vllm", "megatron-core", "megatron-bridge", "mbridge"):' \
+    '    print(f"  {pkg}: {m.version(pkg)}")' \
+    'import json, pathlib, subprocess' \
+    'direct_url = json.loads(pathlib.Path(m.distribution("vllm").locate_file("vllm-0.24.0.dist-info/direct_url.json")).read_text())' \
+    'assert direct_url["url"] == "file:///opt/vllm-for-sail", direct_url' \
+    'commit = subprocess.check_output(["git", "-C", "/opt/vllm-for-sail", "rev-parse", "HEAD"], text=True).strip()' \
+    'assert commit == "7e9a2e2ec90f259f5c19a3d26b7a2fadc0ef1918", commit' \
+    'import os' \
+    'assert os.environ["PPU_SDK"] == "/usr/local/PPU_SDK"' \
+    'assert os.environ["CUDA_HOME"] == "/usr/local/PPU_SDK/CUDA_SDK"' \
+    'assert os.environ["NVTE_CUDA_INCLUDE_DIR"] == "/usr/local/PPU_SDK/CUDA_SDK/include"' \
+    'assert os.environ["PYTORCH_ALLOC_CONF"] == "large_segment_size_mb:16"' \
+    'assert os.environ["VERL_DISABLE_EXPANDABLE_SEGMENTS"] == "1"' \
+    'assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"' \
+    'vllm_files = {str(p) for p in m.distribution("vllm").files}' \
+    'assert "vllm/platforms/ppu.py" in vllm_files' \
+    'assert m.version("flash-attn-3") == "2.8.2+v0.2.0.ppu2.2.0"' \
+    'fa3 = pathlib.Path(m.distribution("flash-attn-3").locate_file("flash_attn_3/flash_attn_interface.py"))' \
+    'assert fa3.is_file(), fa3' \
+    'import dataclasses' \
+    'from vllm.engine.arg_utils import EngineArgs' \
+    'fields = {f.name for f in dataclasses.fields(EngineArgs)}' \
+    'assert "mm_processor_cache_gb" in fields, "FAIL: vLLM has no mm_processor_cache_gb arg"' \
+    'import site, pathlib' \
+    'sp = pathlib.Path(site.getsitepackages()[0])' \
+    'assert not (sp / "flash_attn" / "cute").exists(), "FAIL: flash_attn/cute still present (FA4 would be selected)"' \
+    'assert not list(sp.glob("flash_attn_4-*.dist-info")), "FAIL: flash-attn-4 dist-info still present"' \
+    'print("Final guard: verl 0.9.1 PPU vLLM package set verified OK")' \
+    > /tmp/final_guard.py && UKI_LOGGER_LEVEL=3 python3 /tmp/final_guard.py
+
+WORKDIR /opt/verl

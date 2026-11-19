@@ -35,7 +35,7 @@ from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from verl.utils.device import get_device_id
+from verl.utils.device import get_device_id, get_torch_device, is_support_ipc
 from verl.utils.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
@@ -377,12 +377,18 @@ class ServerAdapter(BaseRollout):
             async for params_batch in get_named_tensor_buckets(
                 weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
             ):
+                ipc_params_batch = [(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch]
                 await sgl_update_weights(
                     engine=self._engine,
-                    params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
+                    params_batch=ipc_params_batch,
                     device_mesh_key="infer_tp",
                     device_mesh=self.device_mesh,
                 )
+                torch.distributed.barrier(group=self.device_mesh["infer_tp"].get_group())
+                del ipc_params_batch, params_batch
+
+            if is_support_ipc():
+                get_torch_device().ipc_collect()
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
