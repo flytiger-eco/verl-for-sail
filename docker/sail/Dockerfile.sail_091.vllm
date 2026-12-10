@@ -172,8 +172,10 @@ RUN pip install setuptools==80.9.0 packaging==25.0 \
 # 7b. Rust toolchain (vllm-rs frontend is a required artifact on PPU)
 ENV RUSTUP_HOME=/opt/rust/rustup
 ENV CARGO_HOME=/opt/rust/cargo
-ENV RUSTUP_DIST_SERVER=https://rsproxy.cn
-ENV RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+# Official Rust CDN: the rsproxy.cn mirror returns 504 from the GitHub-hosted
+# (US) runners that build this image.
+ENV RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ENV RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
 ENV RUSTUP_USE_CURL=1
 ENV PATH="${CARGO_HOME}/bin:${PATH}"
 
@@ -182,14 +184,9 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL \
     sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none && \
     rm -f /tmp/rustup-init.sh
 
-# crates via rsproxy mirror; git deps via git CLI
+# crates via the official crates.io sparse index (rsproxy.cn 504s from US
+# runners); git deps via git CLI
 COPY <<'CARGO_CFG' ${CARGO_HOME}/config.toml
-[source.crates-io]
-replace-with = "rsproxy-sparse"
-
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
-
 [net]
 retry = 10
 git-fetch-with-cli = true
