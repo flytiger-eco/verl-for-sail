@@ -29,6 +29,7 @@ RUN git config --global http.postBuffer 524288000 && \
 
 # Global pip index for build-isolation subprocesses
 ENV PIP_INDEX_URL="https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
+ENV PIP_EXTRA_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/"
 ENV CUDA_HOME=/usr/local/PPU_SDK/CUDA_SDK
 ENV NVTE_CUDA_INCLUDE_DIR=/usr/local/PPU_SDK/CUDA_SDK/include
 
