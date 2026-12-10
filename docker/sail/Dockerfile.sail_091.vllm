@@ -2,20 +2,11 @@
 
 # VERL v0.9.1 PPU Docker Image (Megatron actor + vLLM 0.24.0 rollout)
 #
-# Base image ships the sglang 0.5.17 PPU native stack: torch==2.11.0,
-# triton, NumPy 1.26.4, FlashAttention, FlashInfer, DeepEP, TransformerEngine,
-# sglang-kernel and other PPU wheels. The sglang Python package is removed while
-# preserving these native wheels. TransformerEngine is then upgraded from the base
-# image's 2.5 to 2.16+v0.1.0.ppu2.2.0 (Step 1). vLLM 0.24.0 is built directly from
-# the pinned vllm-for-sail source commit; no prebuilt vLLM wheel or local source
-# patch is used.
-#
-# Build (standalone attachment: only this file needed in build dir):
-#   docker build -f Verl0.9.1_vllm_Dockerfile -t verl-ppu-vllm:v0.9.1 .
-#
-# Multimodal datasets must set: +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
+# Build (build context is the repo root):
+#   docker build -f docker/sail/Dockerfile.sail_091.vllm -t verl-ppu-vllm:v0.9.1 .
 
-FROM pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+FROM ${BASE_IMAGE}
 
 ARG VERL_COMMIT=v0.9.1
 ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
@@ -77,12 +68,6 @@ ENV PIP_CONSTRAINT=/tmp/verl091-ppu-constraints.txt
 # Reuse only the native PPU stack from the sglang image.
 RUN pip uninstall -y sglang
 
-# Upgrade TransformerEngine to 2.16 (must run before verl/vLLM so later resolution
-# keeps it). The index only publishes a ~7KB meta sdist here: its setup.py resolves
-# the matching prebuilt PPU wheel from the artifactory pypi_generic strategy at build
-# time, so no compilation happens. 2.16 imports onnx_export unconditionally in
-# transformer_engine/pytorch/__init__.py, therefore onnx and onnxscript are required
-# runtime deps and --no-deps must NOT be used.
 RUN pip install "transformer_engine==2.16+v0.1.0.ppu2.2.0"
 
 # =====================================================================

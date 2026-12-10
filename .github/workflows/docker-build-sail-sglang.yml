@@ -1,0 +1,201 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: Build veRL SGLang Image
+
+on:
+  pull_request:
+    paths:
+      - "docker/sail/Dockerfile.sail_091.sglang"
+      - ".github/workflows/docker-build-sail-sglang.yml"
+  push:
+    branches:
+      - "main"
+      - "v*"
+    paths:
+      - "docker/sail/Dockerfile.sail_091.sglang"
+      - ".github/workflows/docker-build-sail-sglang.yml"
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "BASE_IMAGE"
+        required: false
+        default: ""
+      image_tag:
+        description: "ghcr.io/<owner>/verl-for-sail:verl-sglang-v0.9.1"
+        required: false
+        default: ""
+      push:
+        description: "push GHCR"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Dockerfile.sail_091.sglang
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    env:
+      BASE_REGISTRY_USERNAME: ${{ secrets.BASE_REGISTRY_USERNAME }}
+      BASE_REGISTRY_PASSWORD: ${{ secrets.BASE_REGISTRY_PASSWORD }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Dockerfile.sail_091.sglang may not be on the target branch yet when this
+      # workflow itself lands first; guard the remaining steps so this check
+      # stays green until the Dockerfile PR merges.
+      - name: Check Dockerfile presence
+        id: has_dockerfile
+        run: echo "exists=$(test -f docker/sail/Dockerfile.sail_091.sglang && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+
+      - name: Set up Docker Buildx
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image tag and build args
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        id: meta
+        env:
+          INPUT_PUSH: ${{ inputs.push }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_BASE_IMAGE: ${{ inputs.base_image }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Push to GHCR by default; manual runs can disable pushing.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            PUSH="${INPUT_PUSH}"
+          else
+            PUSH="true"
+          fi
+          # Fork PRs have a read-only GITHUB_TOKEN, so build without pushing.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${PR_HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]; then
+            PUSH="false"
+          fi
+          echo "push=${PUSH}" >> "${GITHUB_OUTPUT}"
+
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          IMAGE_TAG="${INPUT_IMAGE_TAG}"
+          if [ -z "${IMAGE_TAG}" ]; then
+            IMAGE_NAME="ghcr.io/${OWNER}/verl-for-sail"
+            TIMESTAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+            if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+              # Isolate PR tags from rolling branch tags; head SHA tags prevent stale local image caches.
+              IMAGE_TAG="${IMAGE_NAME}:verl-sglang-${GITHUB_SHA::7}"
+              TAGS="${IMAGE_TAG}"$'\n'"${IMAGE_NAME}:verl-sglang-${TIMESTAMP}"$'\n'"${IMAGE_NAME}:verl-sglang-pr-${PR_NUMBER}"$'\n'"${IMAGE_NAME}:verl-sglang-pr-${PR_NUMBER}-${PR_HEAD_SHA::7}"
+            else
+              # Update rolling tags per branch; replace invalid tag characters in branch names with hyphens.
+              REF_TAG="$(printf '%s' "${GITHUB_REF_NAME}" | sed 's/[^a-zA-Z0-9_.-]/-/g')"
+              IMAGE_TAG="${IMAGE_NAME}:verl-sglang-${REF_TAG}"
+              TAGS="${IMAGE_TAG}"$'\n'"${IMAGE_NAME}:verl-sglang-${TIMESTAMP}"$'\n'"${IMAGE_NAME}:verl-sglang-${GITHUB_SHA::7}"
+            fi
+          else
+            TAGS="${IMAGE_TAG}"
+          fi
+          echo "image_tag=${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tags<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+          BUILD_ARGS=""
+          if [ -n "${INPUT_BASE_IMAGE}" ]; then
+            BUILD_ARGS="BASE_IMAGE=${INPUT_BASE_IMAGE}"
+          fi
+          {
+            echo "build_args<<EOF"
+            echo "${BUILD_ARGS}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Login to base image registry
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && env.BASE_REGISTRY_USERNAME != '' && env.BASE_REGISTRY_PASSWORD != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: pkg.flytiger-eco.com
+          username: ${{ env.BASE_REGISTRY_USERNAME }}
+          password: ${{ env.BASE_REGISTRY_PASSWORD }}
+
+      - name: Login to GHCR
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build verl-for-sail SGLang image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/sail/Dockerfile.sail_091.sglang
+          platforms: linux/amd64
+          load: ${{ steps.meta.outputs.push != 'true' }}
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=verl-sail-sglang
+          cache-to: type=gha,scope=verl-sail-sglang,mode=max,ignore-error=true
+
+      - name: Record image publication
+        id: publication
+        uses: actions/github-script@v7
+        env:
+          PUBLISHED: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const published = process.env.PUBLISHED === 'true';
+            const image = published
+              ? `${process.env.IMAGE_TAG.replace(/:[^/]+$/, '')}@${process.env.IMAGE_DIGEST}`
+              : null;
+            fs.writeFileSync(
+              path.join(process.env.RUNNER_TEMP, 'verl-sail-sglang-image-publication.json'),
+              JSON.stringify({ published, image }),
+            );
+
+      - name: Upload image publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verl-sail-sglang-image-publication-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verl-sail-sglang-image-publication.json
+          if-no-files-found: error
+
+      - name: Show image info
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push != 'true' }}
+        run: |
+          docker images
+          docker inspect "${{ steps.meta.outputs.image_tag }}" --format '{{.Id}} {{.Size}} bytes'
+
+      - name: Show pushed image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+        run: |
+          echo "Pushed image tags:"
+          echo "${{ steps.meta.outputs.tags }}"

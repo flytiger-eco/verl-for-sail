@@ -2,24 +2,11 @@
 
 # VERL v0.9.1 PPU Docker Image (Megatron actor + SGLang 0.5.12 rollout)
 #
-# Base image ships torch==2.11.0, torchvision==0.26.0, torchaudio==2.11.0, torchao,
-# torchcodec==0.11.1, torchdata==0.11.0, triton, numpy==2.2.6, flash-attn==2.7.4.post1,
-# flash-attn-3, flash_mla, flashinfer-python==0.6.15.post1, deep_ep, deep_gemm,
-# transformer_engine==2.5.0, torch_memory_saver==0.0.9, xgrammar==0.2.1, tilelang,
-# sglang-kernel and other PPU native wheels.
-# The image comes with sglang 0.5.17; verl 0.9.1 pins sglang==0.5.12, so install
-# the Flytiger PPU 2.2.0 builds of sglang 0.5.12 and its matching kernel.
-# TransformerEngine is upgraded from the base image's 2.5.0 to 2.16+v0.1.0.ppu2.2.0
-# right after the constraints file (see the addendum to Step 1).
-# The Megatron -> SGLang weight-sync fix (per-bucket IPC barrier + ipc_collect,
-# preventing libhggc IPC handle close from hanging on PPU) is part of this branch's
-# source, so Step 2 installs the build context instead of cloning upstream and
-# patching the installed files inside the image.
-#
 # Build (build context is the repo root):
-#   docker build -f docker/Dockerfile.sglang.ppu -t verl-ppu-sglang:v0.9.1 .
+#   docker build -f docker/sail/Dockerfile.sail_091.sglang -t verl-ppu-sglang:v0.9.1 .
 
-FROM pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+FROM ${BASE_IMAGE}
 
 ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
 ARG MEGATRON_BRIDGE_COMMIT=f83545d981f32310d96c3614008a99389d7ccc71
@@ -72,22 +59,11 @@ cuda-bindings==13.0.0+v0.1.0.ppu2.2.0
 EOF
 ENV PIP_CONSTRAINT=/tmp/verl091-ppu-constraints.txt
 
-# Addendum to Step 1: upgrade TransformerEngine from the base image's 2.5 to 2.16,
-# before any other pip step so later resolution keeps it pinned by the constraints.
-# The index only publishes a ~7KB meta sdist here: its setup.py resolves the matching
-# prebuilt PPU wheel from the artifactory pypi_generic strategy at build time, so no
-# compilation happens. 2.16 imports onnx_export unconditionally in
-# transformer_engine/pytorch/__init__.py, therefore onnx and onnxscript are required
-# runtime deps and --no-deps must NOT be used.
 RUN pip install "transformer_engine==2.16+v0.1.0.ppu2.2.0"
 
 # =====================================================================
 # Step 2: Install verl v0.9.1 from this branch's source (deps in Step 3)
 # =====================================================================
-# Base image already provides key PPU wheels; install verl with --no-deps to keep them.
-# The weight-sync IPC fix lives in verl/workers/rollout/sglang_rollout/sglang_rollout.py,
-# so the build context is copied in rather than cloned from upstream and patched later.
-# Editing verl/*.py invalidates every step below this one.
 
 COPY pyproject.toml setup.py README.md LICENSE Notice.txt /opt/verl/
 COPY verl /opt/verl/verl
@@ -169,7 +145,6 @@ RUN pip uninstall -y fla && \
     python -c "import importlib.metadata as m; assert m.version('fla-core') == m.version('flash-linear-attention')" && \
     python -c "import fla.ops.gated_delta_rule; from fla.modules import FusedRMSNormGated, ShortConvolution" && \
     python -c "from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last, fused_sigmoid_gating_delta_rule_forward_k_last_packed"
-
 
 # =====================================================================
 # Step 8: SGLang 0.5.12 PPU packages from Flytiger
