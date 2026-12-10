@@ -8,6 +8,9 @@
 ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
 FROM ${BASE_IMAGE}
 
+LABEL org.opencontainers.image.title="verl-sail-sglang"
+LABEL org.opencontainers.image.description="verl v0.9.1 SAIL image: Megatron actor + SGLang 0.5.12 rollout"
+
 ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
 ARG MEGATRON_BRIDGE_COMMIT=f83545d981f32310d96c3614008a99389d7ccc71
 ARG MBRIDGE_COMMIT=641a5a01de71080b2200d10e369090e40c9a351c
