@@ -259,7 +259,9 @@ jobs:
             echo "=== run verl PPU unit test set ==="
             # Same pytest scope as gpu_unit_tests.yml; the GPU-only torchrun cases
             # (8-card LinearCrossEntropyTP, Megatron KL TP) do not fit this 4-card
-            # PPU pod and are left out.
+            # PPU pod and are left out. test_correctness_on_gpu.py is also excluded:
+            # it needs a local Qwen3-8B-Base checkpoint (~/models) and an HDFS_ROOT
+            # model store that the GPU cluster provisions but the PPU pod does not.
             python -m pytest -s -x \
               --ignore-glob="*on_npu.py" \
               --ignore-glob="*test_special_*.py" \
@@ -274,6 +276,7 @@ jobs:
               --ignore-glob="*test_shared_memory*" \
               --ignore-glob="tests/workers/rollout/rollout_trtllm" \
               --ignore-glob="*test_bucketed_weight_transfer*" \
+              --ignore-glob="tests/checkpoint_engine/test_correctness_on_gpu.py" \
               tests/
             rc=$?
             echo "[ppu-verl-test] done (exit=$rc)"
