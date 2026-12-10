@@ -38,7 +38,9 @@ jobs:
   build:
     name: Build Dockerfile.sail_091.vllm
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # Cold builds (base image pull + vLLM source compile) exceed 180 minutes on
+    # hosted runners; allow 360 until the GHA layer cache is warm.
+    timeout-minutes: 360
     permissions:
       contents: read
       packages: write
