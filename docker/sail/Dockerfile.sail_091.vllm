@@ -205,6 +205,8 @@ RUN git clone --depth 1 --branch ${VLLM_SAIL_BRANCH} \
         https://github.com/flytiger-eco/vllm-for-sail.git /opt/vllm-for-sail && \
     git -C /opt/vllm-for-sail checkout --detach ${VLLM_SAIL_COMMIT}
 
+# Compile parallelism is capped for GitHub-hosted runners (4 cores / 16 GB):
+# MAX_JOBS=64 with NVCC_THREADS=2 OOM-killed the build mid-compilation.
 RUN cd /opt/vllm-for-sail && \
     export PROTOC="$(python3 -c "import protoc, pathlib; print(pathlib.Path(protoc.__file__).resolve().parent / 'data/bin/protoc')")" && \
     (rustup show active-toolchain || \
@@ -216,7 +218,7 @@ RUN cd /opt/vllm-for-sail && \
     pip install --no-deps tokenspeed-mla==0.1.2 && \
     cargo fetch --manifest-path rust/Cargo.toml && \
     UKI_LOGGER_LEVEL=3 VLLM_TARGET_DEVICE=ppu TORCH_CUDA_ARCH_LIST=8.0 \
-        MAX_JOBS=64 NVCC_THREADS=2 CARGO_BUILD_JOBS=32 \
+        MAX_JOBS=4 NVCC_THREADS=1 CARGO_BUILD_JOBS=4 \
         pip install . --no-deps --no-build-isolation --no-cache-dir --force-reinstall -v
 
 # vllm 0.24.0 pins compressed-tensors==0.17.0 (base image ships 0.17.1)
