@@ -259,9 +259,10 @@ jobs:
             echo "=== run verl PPU unit test set ==="
             # Same pytest scope as gpu_unit_tests.yml; the GPU-only torchrun cases
             # (8-card LinearCrossEntropyTP, Megatron KL TP) do not fit this 4-card
-            # PPU pod and are left out. test_correctness_on_gpu.py is also excluded:
-            # it needs a local Qwen3-8B-Base checkpoint (~/models) and an HDFS_ROOT
-            # model store that the GPU cluster provisions but the PPU pod does not.
+            # PPU pod and are left out. The two model-dependent tests below are also
+            # excluded: they load local checkpoints from ~/models (Qwen3-8B-Base,
+            # Qwen2.5-0.5B-Instruct) and an HDFS_ROOT model store that the GPU cluster
+            # provisions but the PPU pod does not, so they raise HFValidationError.
             python -m pytest -s -x \
               --ignore-glob="*on_npu.py" \
               --ignore-glob="*test_special_*.py" \
@@ -277,6 +278,7 @@ jobs:
               --ignore-glob="tests/workers/rollout/rollout_trtllm" \
               --ignore-glob="*test_bucketed_weight_transfer*" \
               --ignore-glob="tests/checkpoint_engine/test_correctness_on_gpu.py" \
+              --ignore-glob="tests/utils/test_activation_offload.py" \
               tests/
             rc=$?
             echo "[ppu-verl-test] done (exit=$rc)"
