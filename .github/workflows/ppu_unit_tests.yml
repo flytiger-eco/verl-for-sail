@@ -253,6 +253,9 @@ jobs:
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
           timeout_minutes: 360
+          # Pod-side NAS directory holding the pre-provisioned CI model store
+          # (repository secret; internal storage paths stay out of this public file).
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
 
           command: |
             bash <<'PPU_VERL_TEST'
@@ -267,10 +270,34 @@ jobs:
             python --version
             (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
             ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+            echo "=== provision local model assets from NAS ==="
+            # Megatron-style asset handoff: the model store is pre-provisioned on
+            # the NAS; the pod only links it into the ~/models convention the tests
+            # expect, preflights it read-only, and runs fully offline. Nothing is
+            # downloaded at test time.
+            if [ -z "${NAS_MODELS_ROOT:-}" ]; then
+              echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
+              exit 1
+            fi
+            for rel in Qwen/Qwen3-8B-Base Qwen/Qwen2.5-0.5B-Instruct; do
+              if [ ! -f "${NAS_MODELS_ROOT}/${rel}/config.json" ]; then
+                echo "::error::missing NAS model asset: ${NAS_MODELS_ROOT}/${rel}/config.json"
+                exit 1
+              fi
+            done
+            if [ -e "${HOME}/models" ] || [ -L "${HOME}/models" ]; then
+              echo "::error::${HOME}/models already exists; refusing to overwrite"
+              exit 1
+            fi
+            ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
+            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+            echo "~/models -> $(readlink "${HOME}/models") (offline mode)"
             echo "=== run verl PPU unit test set ==="
             # Same pytest scope as gpu_unit_tests.yml; the GPU-only torchrun cases
             # (8-card LinearCrossEntropyTP, Megatron KL TP) do not fit this 4-card
-            # PPU pod and are left out.
+            # PPU pod and are left out. The checkpoint-engine and activation-offload
+            # cases run against the NAS-provisioned ~/models store above
+            # (Qwen3-8B-Base full weights; Qwen2.5-0.5B-Instruct tokenizer only).
             python -m pytest -s -x \
               --ignore-glob="*on_npu.py" \
               --ignore-glob="*test_special_*.py" \
@@ -285,8 +312,6 @@ jobs:
               --ignore-glob="*test_shared_memory*" \
               --ignore-glob="tests/workers/rollout/rollout_trtllm" \
               --ignore-glob="*test_bucketed_weight_transfer*" \
-              --ignore-glob="tests/checkpoint_engine/test_correctness_on_gpu.py" \
-              --ignore-glob="tests/utils/test_activation_offload.py" \
               tests/
             rc=$?
             echo "[ppu-verl-test] done (exit=$rc)"
