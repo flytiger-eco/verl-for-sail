@@ -1,4 +1,16 @@
 # Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """CPU-only contract tests for the Sail workflow infrastructure adapter."""
 
 import ast
@@ -7,7 +19,9 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,6 +139,139 @@ class TestSailWorkflowContracts(unittest.TestCase):
             script = re.sub(r"\$\{\{.*?\}\}", "value", inputs[field])
             subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for resolver behavior tests")
+    def test_resolver_reuses_test_branch_publications_and_keeps_release_fail_closed(self):
+        script = workflow("_sail_resolve_image.yml")["jobs"]["resolve-image"]["steps"][-1]["with"]["script"]
+        harness = r"""
+const fs = require('node:fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const repo = 'flytiger-eco/verl-for-sail';
+const image = 'ghcr.io/flytiger-eco/verl-for-sail@sha256:' + 'a'.repeat(64);
+Object.assign(process.env, {
+  EVENT_NAME: input.event, EVENT_SHA: 'current', REF_NAME: input.branch,
+  PR_HEAD_SHA: input.event === 'pull_request' ? 'current' : '',
+  PR_HEAD_REF: 'feature', PR_NUMBER: input.event === 'pull_request' ? '1' : '',
+  PR_HEAD_REPO: repo, BASE_REPO: repo, BASE_REF: input.branch, IMAGE_BACKEND: 'vllm',
+});
+const result = { outputs: {}, failures: [], currentQueries: 0, scopes: [], artifacts: [] };
+const run = (id, overrides = {}) => ({
+  id, run_attempt: 1, head_sha: id === 9 ? 'current' : 'earlier',
+  head_branch: input.branch, head_repository: { full_name: repo },
+  event: input.event, pull_requests: [{ number: 1 }],
+  status: 'completed', conclusion: 'success', ...overrides,
+});
+let downloaded;
+const paginate = async (method, args) => {
+  if (method === 'runs') {
+    result.currentQueries++;
+    return [run(9, { conclusion: input.mode === 'failed' ? 'failure' : 'success' })];
+  }
+  result.artifacts.push(args.run_id);
+  return [{ id: args.run_id, name: 'verl-sail-vllm-image-publication-1', expired: args.run_id === 7 }];
+};
+paginate.iterator = async function* (method, args) {
+  result.scopes.push({ branch: args.branch, status: args.status });
+  yield { data: input.mode === 'missing' ? [] : [
+    run(9), run(8, { head_repository: { full_name: 'untrusted/fork' } }),
+    run(7, { event: 'push' }), run(6, { event: 'push' }), run(5, { event: 'push' }),
+  ] };
+};
+const github = {
+  paginate,
+  rest: { actions: {
+    listWorkflowRuns: 'runs', listWorkflowRunArtifacts: 'artifacts',
+    downloadArtifact: async args => { downloaded = args.artifact_id; return { data: Buffer.from('archive') }; },
+    getWorkflowRun: async () => { throw new Error('unexpected build polling'); },
+  } },
+};
+const scriptRequire = name => {
+  if (name === 'node:fs') return { mkdtempSync: () => '/unused', writeFileSync() {}, rmSync() {} };
+  if (name === 'node:child_process') return { execFileSync: () => JSON.stringify({
+    published: downloaded !== 6,
+    image: input.mode === 'invalid' ? 'mutable:latest' : image,
+  }) };
+  return require(name);
+};
+const core = {
+  info() {}, setOutput: (key, value) => { result.outputs[key] = value; },
+  setFailed: message => { result.failures.push(message); },
+};
+const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+(async () => {
+  try { await new AsyncFunction('require', 'github', 'context', 'core', input.script)(
+    scriptRequire, github, { repo: { owner: 'flytiger-eco', repo: 'verl-for-sail' } }, core,
+  ); } catch (error) { result.error = error.message; }
+  console.log(JSON.stringify(result));
+})();
+"""
+        for branch, event, mode in (
+            ("v091-ci-test", "push", "success"),
+            ("v091-ci-test", "pull_request", "success"),
+            ("v091-ci-test", "push", "invalid"),
+            ("v091-ci-test", "push", "missing"),
+            ("main", "push", "success"),
+            ("main", "push", "failed"),
+        ):
+            with self.subTest(branch=branch, event=event, mode=mode):
+                completed = subprocess.run(
+                    ["node", "-e", harness],
+                    input=json.dumps({"script": script, "branch": branch, "event": event, "mode": mode}),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                result = json.loads(completed.stdout)
+                if branch == "v091-ci-test":
+                    self.assertEqual(result["currentQueries"], 0)
+                    self.assertEqual(result["scopes"], [{"branch": branch, "status": "success"}])
+                    if mode != "missing":
+                        self.assertEqual(result["artifacts"], [7, 6, 5])
+                else:
+                    self.assertEqual(result["currentQueries"], 1)
+                    self.assertEqual(result["scopes"], [])
+                if mode == "invalid":
+                    self.assertIn("invalid published image reference", result["error"])
+                    self.assertEqual(result["outputs"], {})
+                elif mode in ("missing", "failed"):
+                    self.assertTrue(result["failures"])
+                    self.assertEqual(result["outputs"], {})
+                else:
+                    self.assertEqual(result["failures"], [])
+                    self.assertNotIn("error", result)
+                    self.assertEqual(
+                        result["outputs"]["image"], "ghcr.io/flytiger-eco/verl-for-sail@sha256:" + "a" * 64
+                    )
+
+    def test_earlier_image_resolvers_match_shared_selection_logic(self):
+        shared = workflow("_sail_resolve_image.yml")["jobs"]["resolve-image"]["steps"][-1]["with"]["script"]
+        for name in EARLIER_WORKFLOWS:
+            with self.subTest(workflow=name):
+                job = workflow(name.removesuffix(".yml") + "_sail.yml")["jobs"]["resolve-image"]
+                script = job["steps"][-1]["with"]["script"]
+                normalized = script.replace("process.env.IMAGE_BACKEND || 'sglang'", "process.env.IMAGE_BACKEND")
+                self.assertEqual(normalized.strip(), shared.strip())
+
+    def test_python_license_check_accepts_sail_headers_and_rejects_missing_headers(self):
+        checker = ROOT / "tests/special_sanity/check_license.py"
+        subprocess.run(
+            [sys.executable, str(checker), "--directories", str(ROOT / "scripts/ci/run_sail_workflow.py"), __file__],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        with tempfile.TemporaryDirectory(prefix=".sail-workflow-test-", dir=ROOT) as directory:
+            unlicensed = Path(directory) / "unlicensed.py"
+            unlicensed.write_text("pass\n")
+            result = subprocess.run(
+                [sys.executable, str(checker), "--directories", str(unlicensed)],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not contain license", result.stderr)
+
     def test_preprocessing_paths_and_outputs(self):
         for script, output in SAIL.PREPROCESS_OUTPUTS.items():
             command = f"$UV_RUN python3 examples/data_preprocess/{script}.py --local_dataset_path raw --local_dir old\n"
@@ -173,6 +320,7 @@ class TestSailWorkflowContracts(unittest.TestCase):
             ROOT / ".github/workflows/_sail_resolve_image.yml",
             ROOT / ".github/actions/sail-test/action.yml",
             ROOT / "scripts/ci/run_sail_workflow.py",
+            ROOT / "tests/special_sanity/check_license.py",
             Path(__file__),
         ]
         for path in files:

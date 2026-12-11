@@ -136,6 +136,8 @@ jobs:
             const baseRef = process.env.BASE_REF;
             const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
             const isFork = isPR && headRepo !== baseRepo;
+            // Integration tests reuse existing publications from this exact branch.
+            const reusePublished = (isPR ? baseRef : refName) === 'v091-ci-test';
             const matchesPR = r =>
               r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
               (r.pull_requests || []).some(p => p.number === Number(prNum));
@@ -178,7 +180,8 @@ jobs:
               return;
             }
             let build = null;
-            for (let i = 0; !isFork && i < 20 && !build; i++) {
+            if (reusePublished) core.info('reusing an existing publication from v091-ci-test');
+            for (let i = 0; !reusePublished && !isFork && i < 20 && !build; i++) {
               const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
                 ...workflow, head_sha: testSha, event: eventName,
               });
@@ -217,7 +220,7 @@ jobs:
             }
 
             const scopes = [];
-            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            if (isPR && !isFork && !reusePublished) scopes.push({ branch: headRef, accepts: matchesPR });
             scopes.push({
               branch: isPR ? baseRef : refName,
               accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
@@ -229,6 +232,7 @@ jobs:
               )) {
                 for (const run of runs) {
                   if (!accepts(run) || run.id === build?.id) continue;
+                  if (reusePublished && run.head_sha === testSha) continue;
                   const image = await publishedImage(run);
                   if (!image) continue;
                   core.setOutput('image', image);
@@ -240,7 +244,7 @@ jobs:
             core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);
 
   e2e_ppo_trainer_megatron-deepseek:
-    name: Sail SGLang Megatron DeepSeek (M890 8 cards)
+    name: Sail SGLang Megatron DeepSeek (Zhenwu-M890 8 cards)
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
@@ -372,7 +376,7 @@ jobs:
             PPU_SGLANG_DEEPSEEK_E2E
 
   e2e_ppo_trainer_megatron-qwen3:
-    name: Sail SGLang Megatron Qwen3 (M890 8 cards)
+    name: Sail SGLang Megatron Qwen3 (Zhenwu-M890 8 cards)
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
