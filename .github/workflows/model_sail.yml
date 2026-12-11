@@ -33,6 +33,7 @@ jobs:
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
+      PIP_CONSTRAINT: /workspace/source/.sail-pytest-constraints.txt
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -57,6 +58,7 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+          printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
       # The transformers 4.54.1 step uses a private overlay, not a global downgrade.
       - name: Run all upstream rmpad and distributed test steps
         uses: ./.github/actions/sail-test
@@ -73,6 +75,7 @@ jobs:
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
+      PIP_CONSTRAINT: /workspace/source/.sail-pytest-constraints.txt
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -97,6 +100,7 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+          printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
       - name: Run all upstream FSDP2 test steps
         uses: ./.github/actions/sail-test
         with:
@@ -112,6 +116,7 @@ jobs:
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
+      PIP_CONSTRAINT: /workspace/source/.sail-pytest-constraints.txt
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -136,6 +141,7 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+          printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
       - name: Run all upstream engine and fused-forward test steps
         uses: ./.github/actions/sail-test
         with:

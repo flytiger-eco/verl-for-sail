@@ -304,8 +304,10 @@ jobs:
             mkdir -p "${XDG_CONFIG_HOME}/git"
             printf '[safe]\n\tdirectory = /workspace/source\n' > "${XDG_CONFIG_HOME}/git/config"
             git rev-parse --show-toplevel
-            python3 -m pip install -r requirements-test.txt
+            python3 -m pip install -r requirements-test.txt \
+              'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0'
             python3 -m pip install --no-deps --no-build-isolation -e .
+            python3 -c "import pytest, pytest_asyncio; assert pytest.__version__ == '7.2.0'; assert pytest_asyncio.__version__ == '0.21.2'; assert hasattr(pytest, 'PytestUnhandledCoroutineWarning')"
 
           command: |
             bash <<'PPU_VLLM_SAIL_TEST'

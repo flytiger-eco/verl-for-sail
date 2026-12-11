@@ -31,6 +31,7 @@ jobs:
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
+      PIP_CONSTRAINT: /workspace/source/.sail-pytest-constraints.txt
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -55,6 +56,7 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+          printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
       # Includes genRM, disRM, both agent reward loops and V1 colocated disRM E2E.
       - name: Run all upstream vLLM reward model test steps
         uses: ./.github/actions/sail-test
