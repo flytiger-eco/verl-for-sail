@@ -258,7 +258,8 @@ jobs:
             # git in the pod sees the unpacked checkout as a foreign owner
             # ("dubious ownership", exit 128); tests that shell out to git
             # need this to pass.
-            git config --global --add safe.directory "${PWD}" || true
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
             # HF env mirrors cpu_unit_tests.yml (online hf-mirror.com): some CPU
             # tests resolve repo ids and need the online lookup path that
             # HF_HUB_OFFLINE would break with LocalEntryNotFoundError.
@@ -325,23 +326,63 @@ jobs:
             # restricts collection to the *_on_cpu.py suffix across tests/.
             echo '[pytest]' > pytest.ini
             echo 'python_files = *_on_cpu.py' >> pytest.ini
-            # Capture the exit code instead of letting set -e abort: on this
-            # image the interpreter can segfault during shutdown (ray/fork
-            # teardown) AFTER pytest has printed a fully passing summary
-            # (run 48752453033: 1365 passed, then SIGSEGV at exit). Trust the
-            # summary line in that case; any real failure still fails the job.
-            set +e
-            python -m pytest -s -x --asyncio-mode=auto tests/ 2>&1 | tee /tmp/cpu_pytest.log
-            rc=${PIPESTATUS[0]}
-            set -e
-            if [ "$rc" -ne 0 ]; then
-              if [ "$rc" -gt 128 ] && grep -Eq '=+ [0-9]+ passed[^=]*=+ *$' /tmp/cpu_pytest.log \
-                && ! grep -Eq 'failed|error' <(grep -E '^=+ .* =+$' /tmp/cpu_pytest.log | tail -1); then
-                echo "[ppu-cpu-sail] pytest exited $rc (signal $((rc - 128))) during shutdown after a fully passing summary; tolerating"
-              else
-                echo "::error::pytest failed with exit code $rc"
-                exit "$rc"
-              fi
-            fi
+            # pytest.main returns only after fixture teardown and pytest unconfigure.
+            # Exit with its real status before native interpreter/atexit cleanup.
+            # Use a regular log file: orphaned Ray children cannot keep a tee pipe open.
+            python - <<'CPU_PYTEST'
+            import faulthandler
+            import os
+            import signal
+            import subprocess
+            import sys
+            import tempfile
+            import time
+            from pathlib import Path
+
+            child = r'''
+            import faulthandler
+            import os
+            import sys
+            import pytest
+            faulthandler.enable()
+            faulthandler.dump_traceback_later(900, repeat=True)
+            result = pytest.main([
+                "-s", "-x", "--asyncio-mode=auto",
+                "-W", "error::pytest.PytestUnhandledCoroutineWarning", "tests/",
+            ])
+            faulthandler.cancel_dump_traceback_later()
+            print(f"[ppu-cpu-sail] pytest.main completed teardown: exit={int(result)}", flush=True)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(int(result))
+            '''
+            log = Path('/tmp/cpu_pytest.log')
+            with log.open('w') as output, log.open() as reader:
+                process = subprocess.Popen(
+                    [sys.executable, '-u', '-c', child], stdout=output,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                deadline = time.monotonic() + 2700
+                try:
+                    while process.poll() is None:
+                        text = reader.read()
+                        if text:
+                            print(text, end='', flush=True)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('pytest did not return after teardown within 45 minutes')
+                        time.sleep(1)
+                    print(reader.read(), end='', flush=True)
+                    status = process.wait()
+                finally:
+                    # Only this test process group is cleaned up, never unrelated pods.
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        time.sleep(2)
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if status != 0:
+                    raise SystemExit(status if status > 0 else 128 - status)
+            CPU_PYTEST
             echo "[ppu-cpu-sail] CPU test groups passed"
             PPU_CPU_SAIL_TEST

@@ -63,6 +63,10 @@ jobs:
   e2e_v1_separate_async_opd_megatron:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /workspace/source
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest

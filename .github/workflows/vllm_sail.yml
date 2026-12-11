@@ -294,6 +294,13 @@ jobs:
           # Pod-side NAS directory holding the pre-provisioned CI model store
           # (repository secret; internal storage paths stay out of this public file).
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          setup_command: &vllm_setup |
+            set -eo pipefail
+            cd /workspace/source
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
+            python3 -m pip install -r requirements-test.txt
+            python3 -m pip install --no-deps --no-build-isolation -e .
 
           command: |
             bash <<'PPU_VLLM_SAIL_TEST'
@@ -302,7 +309,10 @@ jobs:
             # git in the pod sees the unpacked checkout as a foreign owner
             # ("dubious ownership", exit 128); tests that shell out to git
             # need this to pass.
-            git config --global --add safe.directory "${PWD}" || true
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            export PYTEST_ADDOPTS="--asyncio-mode=auto -W error::pytest.PytestUnhandledCoroutineWarning"
             export HF_ENDPOINT=https://hf-mirror.com
             export HF_HUB_ENABLE_HF_TRANSFER=0
             echo "=== environment self-check ==="
@@ -350,10 +360,9 @@ jobs:
             ray stop --force
             python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k" --local_dir "${HOME}/data/gsm8k"
             echo "=== vLLM rollout async agent loop ==="
-            # standalone_rollout needs 2 nodes x 4 cards (nnodes=2) plus the 30B MoE
-            # weights; a single 8-card pod cannot provide that, so skip it here.
-            ROLLOUT_NAME=vllm python -m pytest -svvv tests/experimental/agent_loop \
-              --ignore=tests/experimental/agent_loop/test_standalone_rollout.py
+            # TP=2/4 creates single-node replicas consuming eight cards in total.
+            # Preserve the whole upstream collection, including standalone rollout.
+            ROLLOUT_NAME=vllm python -m pytest -svvv tests/experimental/agent_loop
             echo "=== vLLM agent loop with continuous token ==="
             ray stop --force
             ENABLE_CONTINUOUS_TOKEN=1 ROLLOUT_NAME=vllm python -m pytest -svvv \
@@ -367,7 +376,7 @@ jobs:
   # Mirrors the vllm_checkpoint_engine job in vllm.yml; runs in parallel with
   # the vllm job above (both only need resolve-image).
   vllm_checkpoint_engine:
-    name: vllm-sail checkpoint engine (Zhenwu-M890 4 cards)
+    name: vllm-sail checkpoint engine (Zhenwu-M890 8 cards)
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
@@ -397,7 +406,8 @@ jobs:
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
-          nproc_per_node: 4
+          # Four trainer cards plus four standalone rollout cards; fixtures stay unchanged.
+          nproc_per_node: 8
           node_selector: ${{ env.NODE_SELECTOR }}
           host_volumes: ${{ env.HOST_VOLUMES }}
           image: ${{ needs.resolve-image.outputs.image }}
@@ -411,12 +421,16 @@ jobs:
           # Pod-side NAS directory holding the pre-provisioned CI model store
           # (repository secret; internal storage paths stay out of this public file).
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          setup_command: *vllm_setup
 
           command: |
             bash <<'PPU_VLLM_SAIL_CKPT'
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
-            git config --global --add safe.directory "${PWD}" || true
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            export PYTEST_ADDOPTS="--asyncio-mode=auto -W error::pytest.PytestUnhandledCoroutineWarning"
             export HF_ENDPOINT=https://hf-mirror.com
             export HF_HUB_ENABLE_HF_TRANSFER=0
             echo "=== environment self-check ==="

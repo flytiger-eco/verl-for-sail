@@ -250,7 +250,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout verl-for-sail
         id: checkout
@@ -279,17 +279,231 @@ jobs:
           image: ${{ needs.resolve-image.outputs.image }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
-          timeout_minutes: 60
+          timeout_minutes: 120
           cleanup_policy: always
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          setup_command: &sail_asys_setup |
+            set -eo pipefail
+            cd /workspace/source
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
+            python3 -m pip install -r requirements-test.txt
+            python3 -m pip install --no-deps --no-build-isolation -e .
+            mkdir -p /tmp/verl-sail-asys
+            cat > /tmp/verl-sail-asys/env.sh <<'ASYS_ENV'
+            # Source this again in the test shell; setup exports need not survive.
+            if [ -n "${ASIGHT_HOME:-}" ] && [ -f "${ASIGHT_HOME}/envsetup.sh" ]; then
+              source "${ASIGHT_HOME}/envsetup.sh"
+            elif [ -n "${PPU_SDK_HOME:-}" ] && [ -f "${PPU_SDK_HOME}/asight/envsetup.sh" ]; then
+              source "${PPU_SDK_HOME}/asight/envsetup.sh"
+            fi
+            if ! command -v asys >/dev/null 2>&1; then
+              echo "::error::asys is required; initialize Asight in the image or set ASIGHT_HOME"
+              exit 1
+            fi
+            export PATH="/tmp/verl-sail-asys:${PATH}"
+            ASYS_ENV
+            source /tmp/verl-sail-asys/env.sh
+            python3 - <<'ASYS_WRAPPER'
+            import os
+            import shutil
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            asys = shutil.which("asys")
+            if not asys:
+                raise SystemExit("asys executable is missing")
+            subprocess.run([asys, "--version"], check=True, timeout=30)
+            help_result = subprocess.run(
+                [asys, "profile", "-h"], capture_output=True, text=True, check=True, timeout=30
+            )
+            help_text = help_result.stdout + help_result.stderr
+            for option in ("hggc-memory-usage", "capture-range", "capture-range-end", "kill", "wait", "output"):
+                if option not in help_text:
+                    raise SystemExit(f"asys profile lacks required option: {option}")
+
+            wrapper = r'''import os
+            import re
+            import sys
+            from pathlib import Path
+
+            ASYS_EXECUTABLE = None
+            TRACE_MAP = {"cuda": "hggc", "nvtx": "hgtx", "cublas": "acblas", "cudnn": "acdnn"}
+            ALIASES = {"t": "trace", "o": "output"}
+            OPTIONS = {
+                "trace", "output", "cuda-memory-usage", "cuda-graph-trace",
+                "capture-range", "capture-range-end", "kill", "stop-on-exit",
+            }
+
+
+            def translate(argv):
+                if not argv or argv[0] != "profile":
+                    raise ValueError("Only the CI's nsys profile invocation is supported")
+                options = {}
+                index = 1
+                while index < len(argv):
+                    token = argv[index]
+                    if token == "--":
+                        index += 1
+                        break
+                    if not token.startswith("-"):
+                        break
+                    name, separator, value = token.lstrip("-").partition("=")
+                    name = ALIASES.get(name, name)
+                    if name not in OPTIONS:
+                        raise ValueError(f"Unsupported nsys option: {token}")
+                    if not separator:
+                        index += 1
+                        if index >= len(argv) or argv[index].startswith("-"):
+                            raise ValueError(f"Missing value for nsys option: {token}")
+                        value = argv[index]
+                    if not value or name in options:
+                        raise ValueError(f"Empty or duplicate nsys option: {name}")
+                    options[name] = value
+                    index += 1
+                application = argv[index:]
+                if not application:
+                    raise ValueError("Missing profiled application")
+
+                traces = []
+                for trace in options.get("trace", "cuda,nvtx,cublas").split(","):
+                    trace = trace.strip()
+                    if trace == "ucx":
+                        print("[warn] asys CI adaptation: UCX tracing is unavailable; omitting ucx", file=sys.stderr)
+                    elif trace in TRACE_MAP:
+                        if TRACE_MAP[trace] not in traces:
+                            traces.append(TRACE_MAP[trace])
+                    else:
+                        raise ValueError(f"Unsupported nsys trace: {trace}")
+                if not traces:
+                    raise ValueError("No supported trace remains")
+                command = ["profile", "--trace", ",".join(traces)]
+                if "cuda-memory-usage" in options:
+                    value = options["cuda-memory-usage"]
+                    if value not in ("true", "false"):
+                        raise ValueError("cuda-memory-usage must be true or false")
+                    command += ["--hggc-memory-usage", value]
+                if "cuda-graph-trace" in options:
+                    if options["cuda-graph-trace"] != "graph":
+                        raise ValueError("Only the CI's graph tracing mode can be adapted")
+                    print("[warn] asys CI adaptation: graph granularity has no equivalent; using native HGGC tracing", file=sys.stderr)
+                capture = options.get("capture-range", "none")
+                if capture not in ("none", "cudaProfilerApi"):
+                    raise ValueError(f"Unsupported capture range: {capture}")
+                if "capture-range" in options:
+                    command += ["--capture-range", "hggcProfilerApi" if capture == "cudaProfilerApi" else "none"]
+                if "capture-range-end" in options:
+                    value = options["capture-range-end"]
+                    if not re.fullmatch(r"repeat-shutdown:[1-9][0-9]*", value):
+                        raise ValueError(f"Unsupported capture-range-end: {value}")
+                    command += ["--capture-range-end", value]
+                if options.get("kill", "none") != "none":
+                    raise ValueError("The CI collector must not kill the training process")
+                if options.get("stop-on-exit", "true") != "true":
+                    raise ValueError("stop-on-exit=false has no supported CI mapping")
+                command += ["--kill", "none", "--wait", "primary"]
+                output = options.get("output", "worker_process_%p")
+                # Ray's real startup probe keeps its name; never fabricate an nsys report.
+                if Path(output).name != "empty":
+                    output += ".worker" if capture == "cudaProfilerApi" else ".controller"
+                command += ["--output", output]
+                return command + application
+
+
+            def self_test():
+                import contextlib
+                import io
+
+                with contextlib.redirect_stderr(io.StringIO()) as warnings:
+                    command = translate([
+                        "profile", "--trace=cuda,nvtx,cublas,ucx", "--cuda-memory-usage=true",
+                        "--cuda-graph-trace=graph", "--capture-range=cudaProfilerApi",
+                        "--capture-range-end=repeat-shutdown:6", "--kill=none",
+                        "-o", "/tmp/ray/logs/nsight/worker_process_%p", "python", "-m", "trainer",
+                    ])
+                assert command == [
+                    "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "true",
+                    "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
+                    "--kill", "none", "--wait", "primary", "--output",
+                    "/tmp/ray/logs/nsight/worker_process_%p.worker", "python", "-m", "trainer",
+                ]
+                assert "UCX" in warnings.getvalue() and "graph granularity" in warnings.getvalue()
+                probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '\"\"'])
+                assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '\"\"']
+                controller = translate(["profile", "--output=worker_process_%p", "--", "python", "--trace=cuda"])
+                assert controller[-3:] == ["worker_process_%p.controller", "python", "--trace=cuda"]
+                for invalid in (
+                    [], ["stats"], ["profile"], ["profile", "--unknown=true", "python"],
+                    ["profile", "-o"], ["profile", "-t", "cuda", "--trace=nvtx", "python"],
+                    ["profile", "--capture-range-end=None", "python"],
+                    ["profile", "--capture-range-end=repeat-shutdown:0", "python"],
+                    ["profile", "--kill=9", "python"], ["profile", "--stop-on-exit=false", "python"],
+                    ["profile", "--cuda-memory-usage=yes", "python"],
+                    ["profile", "--cuda-graph-trace=node", "python"],
+                ):
+                    try:
+                        translate(invalid)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError(f"Invalid invocation accepted: {invalid}")
+                from unittest.mock import patch
+
+                with contextlib.redirect_stderr(io.StringIO()), patch("os.execv") as execute:
+                    main(["profile", "--capture-range=cudaProfilerApi", "python", "-m", "trainer"])
+                    assert execute.call_args.args[0] == ASYS_EXECUTABLE
+                    assert execute.call_args.args[1][-3:] == ["python", "-m", "trainer"]
+                    execute.reset_mock()
+                    main(["--version"])
+                    execute.assert_called_once_with(ASYS_EXECUTABLE, [ASYS_EXECUTABLE, "--version"])
+                    execute.reset_mock()
+                    try:
+                        main(["profile", "--unknown=true", "python"])
+                    except SystemExit:
+                        pass
+                    else:
+                        raise AssertionError("Invalid invocation did not fail")
+                    execute.assert_not_called()
+                print("[asys] CI parameter translation and exec self-test passed")
+
+
+            def main(argv):
+                if argv == ["--self-test"]:
+                    self_test()
+                    return
+                if argv in (["--version"], ["-v"]):
+                    command = [ASYS_EXECUTABLE, "--version"]
+                else:
+                    try:
+                        command = [ASYS_EXECUTABLE] + translate(argv)
+                    except ValueError as error:
+                        raise SystemExit(f"[asys] {error}") from error
+                print(f"[asys] launching real collector: {command!r}", file=sys.stderr, flush=True)
+                # exec preserves signals and the collector's exit status for Ray.
+                os.execv(ASYS_EXECUTABLE, command)
+
+
+            if __name__ == "__main__":
+                main(sys.argv[1:])
+            '''
+            wrapper = wrapper.replace("ASYS_EXECUTABLE = None", f"ASYS_EXECUTABLE = {asys!r}")
+            path = Path("/tmp/verl-sail-asys/nsys")
+            path.write_text(f"#!{sys.executable}\n" + wrapper)
+            path.chmod(0o755)
+            subprocess.run([str(path), "--self-test"], check=True)
+            print(f"[asys] Ray nsys compatibility entry point: {path}")
+            ASYS_WRAPPER
           command: |
             bash <<'PPU_SGLANG_DEEPSEEK_E2E'
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
-            git config --global --add safe.directory "${PWD}" || true
+            source /tmp/verl-sail-asys/env.sh
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
             export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
             export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
             export HF_ENDPOINT=https://hf-mirror.com HF_HUB_ENABLE_HF_TRANSFER=0
@@ -367,12 +581,132 @@ jobs:
             ENGINE=sglang MODE=async RESUME_MODE=auto MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct TOTAL_TRAIN_STEPS=2 bash tests/special_e2e/run_ppo_trainer_megatron.sh
             echo "=== DeepSeek: GRPO profiling ==="
             ray stop --force
+            touch /tmp/verl-sail-asys/profile-start
             PROFILE_ENABLE=True ENGINE=sglang ADV_ESTIMATOR=grpo USE_DYNAMIC_BSZ=False MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh
-            if [ ! -d /tmp/ray/session_latest/logs/nsight ] || [ -z "$(ls -A /tmp/ray/session_latest/logs/nsight/)" ]; then
-              echo "[ERROR] not found any profiling files"
-              exit 1
-            fi
-            echo "[SUCCESS] profile success"
+            # Keep the upstream non-empty-directory assertion, but require real worker kernel data.
+            python3 - <<'CHECK_ASYS_REPORTS'
+            import csv
+            import shutil
+            import subprocess
+            import tempfile
+            import time
+            from pathlib import Path
+
+
+            def has_kernels(stream):
+                for row in csv.DictReader(stream):
+                    name = next((value for key, value in row.items() if key and key.strip() == "Name"), "")
+                    durations = [value for key, value in row.items() if key and key.strip().startswith("Total Time")]
+                    try:
+                        if name and name.strip() and any(float(value) > 0 for value in durations):
+                            return True
+                    except (TypeError, ValueError):
+                        continue
+                return False
+
+
+            def fresh_reports(roots, started):
+                reports = set()
+                for root in roots:
+                    if not root.is_dir():
+                        continue
+                    for report in root.rglob("*worker_process_*.worker*.asysrep"):
+                        try:
+                            info = report.stat()
+                            if report.is_file() and info.st_size > 0 and info.st_mtime_ns >= started:
+                                reports.add(report)
+                        except FileNotFoundError:
+                            # A worker may be relocating its report while the test polls.
+                            continue
+                return sorted(reports)
+
+
+            def validate_report(report):
+                with tempfile.TemporaryDirectory(prefix="asys-stats-") as directory:
+                    result = subprocess.run([
+                        shutil.which("asys"), "stats", "--report", "hggc_ppu_kern_sum",
+                        "--format", "csv", "--output", str(Path(directory) / "kernels"),
+                        str(report.resolve()),
+                    ], timeout=120)
+                    if result.returncode != 0:
+                        print(f"[warn] unable to validate kernel summary: {report}")
+                        return False
+                    for summary in Path(directory).glob("kernels*.csv"):
+                        with summary.open(newline="", encoding="utf-8-sig") as stream:
+                            if has_kernels(stream):
+                                return True
+                return False
+
+
+            def self_test():
+                import io
+                from types import SimpleNamespace
+                from unittest.mock import MagicMock
+
+                for data, expected in (
+                    ("Name,Total Time (ns)\nkernel,10\n", True),
+                    ("Name,Total Time (ns)\n", False),
+                    ("Name,Total Time (ns)\nkernel,0\n", False),
+                    ("Name,Total Time (ns)\n,10\n", False),
+                    ("Name,Total Time (ns)\nkernel,invalid\n", False),
+                    ("Name,Total Time (ns)\ncontroller,\n", False),
+                ):
+                    assert has_kernels(io.StringIO(data)) is expected
+                root = MagicMock()
+                report = MagicMock()
+                root.rglob.return_value = [report]
+                report.stat.return_value = SimpleNamespace(st_size=1, st_mtime_ns=10)
+                assert fresh_reports([root], 10) == [report]
+                root.rglob.assert_called_with("*worker_process_*.worker*.asysrep")
+                assert fresh_reports([root], 11) == []
+                report.stat.return_value.st_size = 0
+                assert fresh_reports([root], 10) == []
+                report.stat.side_effect = FileNotFoundError
+                assert fresh_reports([root], 10) == []
+                print("[asys] worker report guard self-test passed")
+
+
+            def main():
+                nsight = Path("/tmp/ray/session_latest/logs/nsight")
+                started = Path("/tmp/verl-sail-asys/profile-start").stat().st_mtime_ns
+                # The profiler may relocate reports to its configured default save_path.
+                roots = (nsight, Path("outputs/profile"), Path.home() / "profiling")
+                deadline = time.monotonic() + 60
+                checked = set()
+                valid = None
+                while time.monotonic() < deadline:
+                    for report in fresh_reports(roots, started):
+                        try:
+                            info = report.stat()
+                            signature = (report, info.st_size, info.st_mtime_ns)
+                            if signature in checked:
+                                continue
+                            checked.add(signature)
+                            if validate_report(report):
+                                valid = report
+                                break
+                        except FileNotFoundError:
+                            continue
+                    if valid:
+                        break
+                    time.sleep(2)
+                if not valid:
+                    raise SystemExit("[ERROR] no fresh asys worker kernel data; probe/controller files do not count")
+                nsight.mkdir(parents=True, exist_ok=True)
+                # Copy a real relocated report back for the original directory assertion.
+                destination = nsight / valid.name
+                if valid.resolve() != destination.resolve():
+                    shutil.copy2(valid, destination)
+                if not any(nsight.iterdir()):
+                    raise SystemExit("[ERROR] not found any profiling files")
+                print(f"[asys] validated worker report: {destination}")
+                print("[SUCCESS] profile success (asys worker kernel data)")
+
+
+            if __name__ == "__main__":
+                self_test()
+                main()
+            CHECK_ASYS_REPORTS
             PPU_SGLANG_DEEPSEEK_E2E
 
   e2e_ppo_trainer_megatron-qwen3:
@@ -382,7 +716,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout verl-for-sail
         id: checkout
@@ -411,17 +745,20 @@ jobs:
           image: ${{ needs.resolve-image.outputs.image }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
-          timeout_minutes: 60
+          timeout_minutes: 120
           cleanup_policy: always
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          setup_command: *sail_asys_setup
           command: |
             bash <<'PPU_SGLANG_QWEN3_E2E'
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
-            git config --global --add safe.directory "${PWD}" || true
+            source /tmp/verl-sail-asys/env.sh
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            git rev-parse --show-toplevel
             export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
             export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
             export HF_ENDPOINT=https://hf-mirror.com HF_HUB_ENABLE_HF_TRANSFER=0
