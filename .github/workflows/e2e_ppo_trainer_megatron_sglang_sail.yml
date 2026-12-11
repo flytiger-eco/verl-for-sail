@@ -288,7 +288,9 @@ jobs:
           setup_command: &sail_asys_setup |
             set -eo pipefail
             cd /workspace/source
-            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            export XDG_CONFIG_HOME="${PWD}/.sail-git-config"
+            mkdir -p "${XDG_CONFIG_HOME}/git"
+            printf '[safe]\n\tdirectory = /workspace/source\n' > "${XDG_CONFIG_HOME}/git/config"
             git rev-parse --show-toplevel
             python3 -m pip install -r requirements-test.txt
             python3 -m pip install --no-deps --no-build-isolation -e .
@@ -502,7 +504,9 @@ jobs:
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
             source /tmp/verl-sail-asys/env.sh
-            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            export XDG_CONFIG_HOME="${PWD}/.sail-git-config"
+            mkdir -p "${XDG_CONFIG_HOME}/git"
+            printf '[safe]\n\tdirectory = /workspace/source\n' > "${XDG_CONFIG_HOME}/git/config"
             git rev-parse --show-toplevel
             export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
             export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
@@ -757,7 +761,9 @@ jobs:
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
             source /tmp/verl-sail-asys/env.sh
-            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${PWD}"
+            export XDG_CONFIG_HOME="${PWD}/.sail-git-config"
+            mkdir -p "${XDG_CONFIG_HOME}/git"
+            printf '[safe]\n\tdirectory = /workspace/source\n' > "${XDG_CONFIG_HOME}/git/config"
             git rev-parse --show-toplevel
             export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
             export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"

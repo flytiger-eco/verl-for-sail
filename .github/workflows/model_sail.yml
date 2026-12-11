@@ -32,9 +32,7 @@ jobs:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: safe.directory
-      GIT_CONFIG_VALUE_0: /workspace/source
+      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -52,6 +50,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+      - name: Stage scoped Git trust for the workload
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
+          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
+          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
       # The transformers 4.54.1 step uses a private overlay, not a global downgrade.
       - name: Run all upstream rmpad and distributed test steps
         uses: ./.github/actions/sail-test
@@ -67,9 +72,7 @@ jobs:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: safe.directory
-      GIT_CONFIG_VALUE_0: /workspace/source
+      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -87,6 +90,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+      - name: Stage scoped Git trust for the workload
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
+          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
+          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
       - name: Run all upstream FSDP2 test steps
         uses: ./.github/actions/sail-test
         with:
@@ -101,9 +111,7 @@ jobs:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     env:
-      GIT_CONFIG_COUNT: '1'
-      GIT_CONFIG_KEY_0: safe.directory
-      GIT_CONFIG_VALUE_0: /workspace/source
+      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -121,6 +129,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+      - name: Stage scoped Git trust for the workload
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
+          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
+          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
       - name: Run all upstream engine and fused-forward test steps
         uses: ./.github/actions/sail-test
         with:
