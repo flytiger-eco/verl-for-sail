@@ -13,12 +13,12 @@ on:
   # Trigger logic and scope mirror vllm.yml.
   push:
     branches:
-      - main
-      - v0.*
+      # TEMP: broadened to v* (as in ppu_unit_tests.yml) so the v091-ci-test
+      # verification branch triggers; restore to main / v0.* for vllm.yml parity.
+      - v*
   pull_request:
     branches:
-      - main
-      - v0.*
+      - v*
     paths:
       - "**/*.py"
       # Other entrypoints
