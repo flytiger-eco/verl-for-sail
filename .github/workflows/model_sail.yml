@@ -59,9 +59,35 @@ jobs:
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
           printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
+      - name: Stage isolated Transformers kernel dependencies
+        shell: bash
+        run: |
+          set -eo pipefail
+          cat > "${GITHUB_WORKSPACE}/.sail-model-shell-env.sh" <<'BASH'
+          python3() {
+            if [[ "$*" == *"transformers==4.54.1"* ]]; then
+              if [[ $# -ne 9 || "$1" != '-m' || "$2" != 'pip' ||
+                    "$3" != 'install' || "$4" != '--no-deps' ||
+                    "$5" != '--target' || "$7" != 'transformers==4.54.1' ||
+                    "$8" != 'tokenizers==0.21.4' || "$9" != 'huggingface-hub==0.36.2' ]]; then
+                printf '%s\n' 'Unsupported Transformers overlay install command' >&2
+                return 1
+              fi
+              printf '%s\n' '[model] Install kernels==0.10.0 only in the Transformers 4.54.1 overlay'
+              command python3 "$@" 'kernels==0.10.0' || return "$?"
+              PYTHONPATH="${6}${PYTHONPATH:+:${PYTHONPATH}}" command python3 -c \
+                "import importlib.metadata as m; assert m.version('transformers') == '4.54.1'; assert m.version('huggingface-hub') == '0.36.2'; assert m.version('kernels') == '0.10.0'; from kernels import get_kernel; from transformers.modeling_utils import PreTrainedModel; print('[model] Isolated Transformers and kernel imports passed')"
+            else
+              command python3 "$@"
+            fi
+          }
+          BASH
+          bash -n "${GITHUB_WORKSPACE}/.sail-model-shell-env.sh"
       # The transformers 4.54.1 step uses a private overlay, not a global downgrade.
       - name: Run all upstream rmpad and distributed test steps
         uses: ./.github/actions/sail-test
+        env:
+          BASH_ENV: /workspace/source/.sail-model-shell-env.sh
         with:
           workflow: model.yml
           job: model_rmpad
