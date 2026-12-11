@@ -40,7 +40,9 @@ permissions:
 
 env:
   NAMESPACE: ppu-sched
-  HOST_VOLUMES: "/nas_aisw:/nas_aisw,/wl_nas:/mnt/wl_nas"
+  # Internal cluster NAS mounts live in a repository secret so this public
+  # workflow does not hardcode internal storage paths.
+  HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
   SOURCE_DIR: /workspace/source
   NODE_SELECTOR: "board-type=OAM-810E"
   # push/PR events have no inputs; fall back to the vLLM image.
@@ -259,10 +261,7 @@ jobs:
             echo "=== run verl PPU unit test set ==="
             # Same pytest scope as gpu_unit_tests.yml; the GPU-only torchrun cases
             # (8-card LinearCrossEntropyTP, Megatron KL TP) do not fit this 4-card
-            # PPU pod and are left out. The two model-dependent tests below are also
-            # excluded: they load local checkpoints from ~/models (Qwen3-8B-Base,
-            # Qwen2.5-0.5B-Instruct) and an HDFS_ROOT model store that the GPU cluster
-            # provisions but the PPU pod does not, so they raise HFValidationError.
+            # PPU pod and are left out.
             python -m pytest -s -x \
               --ignore-glob="*on_npu.py" \
               --ignore-glob="*test_special_*.py" \
