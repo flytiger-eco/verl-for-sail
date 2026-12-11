@@ -1,0 +1,207 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: Resolve published Sail image
+
+on:
+  workflow_call:
+    inputs:
+      backend:
+        type: string
+        required: true
+    outputs:
+      image:
+        description: Published immutable image reference
+        value: ${{ jobs.resolve-image.outputs.image }}
+      exists:
+        description: Whether the backend Dockerfile exists
+        value: ${{ jobs.resolve-image.outputs.exists }}
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-image:
+    if: >-
+      github.repository_owner == 'flytiger-eco' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 450
+    env:
+      IMAGE_BACKEND: ${{ inputs.backend }}
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      exists: ${{ steps.has_dockerfile.outputs.exists }}
+    steps:
+      - name: Validate backend
+        run: |
+          case "$IMAGE_BACKEND" in
+            vllm|sglang) ;;
+            *) echo "::error::Unsupported Sail image backend"; exit 1 ;;
+          esac
+      - name: Checkout verl-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Wait before checkout retry
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+      - name: Checkout verl-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Check Sail Dockerfile presence
+        id: has_dockerfile
+        run: |
+          DOCKERFILE="docker/sail/Dockerfile.sail_091.${IMAGE_BACKEND}"
+          if test -f "$DOCKERFILE"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Sail tests skipped: ${DOCKERFILE} is absent; no tests were run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        id: image
+        timeout-minutes: 420
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_BACKEND: ${{ inputs.backend }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const backend = process.env.IMAGE_BACKEND;
+            const publicationName = `verl-sail-${backend}-image-publication`;
+            const workflow = { ...context.repo, workflow_id: `docker-build-sail-${backend}.yml`, per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `${publicationName}-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, `${publicationName}.json`,
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              const deadline = Date.now() + 390 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; E2E cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);

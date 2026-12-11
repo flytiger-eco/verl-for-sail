@@ -1,0 +1,121 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: model_sail
+
+on:
+  push:
+    branches: [main, v0.*, v091-ci-test]
+  pull_request:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "verl/**/*.py"
+      - ".github/workflows/model_sail.yml"
+      - "tests/special_distributed/test_fsdp_ckpt.py"
+      - "tests/special_distributed/test_tensor_dict.py"
+      - "tests/models/**"
+      - "tests/special_distributed/run_all.sh"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  model_rmpad:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      # The transformers 4.54.1 step uses a private overlay, not a global downgrade.
+      - name: Run all upstream rmpad and distributed test steps
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: model.yml
+          job: model_rmpad
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '20'
+  model_rmpad_fsdp2_unstable:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run all upstream FSDP2 test steps
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: model.yml
+          job: model_rmpad_fsdp2_unstable
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '20'
+  model_engine:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run all upstream engine and fused-forward test steps
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: model.yml
+          job: model_engine
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '20'

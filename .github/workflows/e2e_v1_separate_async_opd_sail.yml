@@ -1,0 +1,93 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_v1_separate_async_opd_sail
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/**"
+      - "verl/trainer/distillation/**"
+      - "verl/trainer/config/**"
+      - "verl/experimental/agent_loop/**"
+      - "verl/experimental/separation/**"
+      - "verl/experimental/teacher_loop/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/models/**"
+      - "verl/single_controller/**"
+      - "verl/workers/**"
+      - "verl/utils/dataset/**"
+      - "verl/utils/megatron_utils.py"
+      - "verl/protocol.py"
+      - ".github/workflows/e2e_v1_separate_async_opd_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async_opd.sh"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+  pull_request:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/**"
+      - "verl/trainer/distillation/**"
+      - "verl/trainer/config/**"
+      - "verl/experimental/agent_loop/**"
+      - "verl/experimental/separation/**"
+      - "verl/experimental/teacher_loop/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/models/**"
+      - "verl/single_controller/**"
+      - "verl/workers/**"
+      - "verl/utils/dataset/**"
+      - "verl/utils/megatron_utils.py"
+      - "verl/protocol.py"
+      - ".github/workflows/e2e_v1_separate_async_opd_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async_opd.sh"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_v1_separate_async_opd_megatron:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      # Preserve the student and both teachers, including the 4/2/2 card split.
+      - name: Run upstream multi-teacher V1 separate_async OPD
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: e2e_v1_separate_async_opd.yml
+          job: e2e_v1_separate_async_opd_megatron
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '30'

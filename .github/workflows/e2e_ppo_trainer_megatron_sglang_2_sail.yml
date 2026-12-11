@@ -1,0 +1,505 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_ppo_trainer_megatron_sglang_2_sail
+
+on:
+  push:
+    branches:
+      - main
+      - v0.*
+      - v091-ci-test
+    paths:
+      - "**/*.py"
+      - "!verl/trainer/fsdp_sft_trainer.py"
+      - "!verl/workers/**/*dp_*.py"
+      - "!verl/utils/fsdp_utils.py"
+      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/model_merger/fsdp_model_merger.py"
+  pull_request:
+    branches:
+      - main
+      - v0.*
+      - v091-ci-test
+    paths:
+      - "**/*.py"
+      - "!docker/**"
+      - "!**/*.md"
+      - "!docs/**"
+      - "!examples/**"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "!verl/trainer/fsdp_sft_trainer.py"
+      - "!verl/workers/**/*dp_*.py"
+      - "!verl/utils/fsdp_utils.py"
+      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/model_merger/fsdp_model_merger.py"
+      - "verl/worksers/rollout/sglang_rollout/*"
+      - ".github/workflows/e2e_ppo_trainer_megatron_sglang_2_sail.yml"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+      - "tests/special_e2e/run_ppo_trainer_megatron.sh"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/config/ppo_megatron_trainer.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NAMESPACE: ppu-sched
+  HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+  SOURCE_DIR: /workspace/source
+  NODE_SELECTOR: "board-type=ZW-M890P"
+  IMAGE_BACKEND: sglang
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-image:
+    name: Resolve Sail SGLang image
+    if: >-
+      github.repository_owner == 'flytiger-eco' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 450
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      exists: ${{ steps.has_dockerfile.outputs.exists }}
+    steps:
+      - name: Checkout verl-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout verl-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Sail Dockerfile presence
+        id: has_dockerfile
+        run: |
+          DOCKERFILE="docker/sail/Dockerfile.sail_091.${IMAGE_BACKEND}"
+          if test -f "${DOCKERFILE}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Sail SGLang E2E skipped: ${DOCKERFILE} is absent; no tests were run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        id: image
+        timeout-minutes: 420
+        uses: actions/github-script@v7
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_BACKEND: ${{ env.IMAGE_BACKEND }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const backend = process.env.IMAGE_BACKEND || 'sglang';
+            const publicationName = `verl-sail-${backend}-image-publication`;
+            const workflow = { ...context.repo, workflow_id: `docker-build-sail-${backend}.yml`, per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `${publicationName}-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, `${publicationName}.json`,
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              const deadline = Date.now() + 390 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; E2E cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);
+
+  e2e_ppo_trainer_fsdp_sglang:
+    name: Sail SGLang FSDP GSM8K (M890 8 cards)
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 70
+    steps:
+      - name: Checkout verl-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout verl-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run GSM8K function reward E2E tests
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 8
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ needs.resolve-image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 40
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          container_options: |
+            shm_size: "64Gi"
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          command: |
+            bash <<'PPU_SGLANG_GSM8K_E2E'
+            set -eo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            export HF_ENDPOINT=https://hf-mirror.com HF_HUB_ENABLE_HF_TRANSFER=0
+            echo "=== environment self-check ==="
+            python --version
+            python -c "import torch; print('torch', torch.__version__); print('device_count', torch.cuda.device_count()); assert torch.cuda.is_available() and torch.cuda.device_count() == 8, 'E2E requires 8 PPU devices'"
+            ppu-smi || echo "[warn] ppu-smi unavailable"
+            python -m pip list
+
+            echo "=== provision local model and dataset assets from NAS ==="
+            if [ -z "${NAS_MODELS_ROOT:-}" ]; then
+              echo "::error::PPU_NAS_MODELS_ROOT secret is not set"
+              exit 1
+            fi
+            for rel in Qwen/Qwen2.5-0.5B; do
+              python3 - "${NAS_MODELS_ROOT}" "${rel}" <<'CHECK_MODEL'
+            import json
+            import sys
+            from pathlib import Path
+
+            rel = sys.argv[2]
+            model_dir = Path(sys.argv[1]) / rel
+
+            def require_file(path):
+                if not path.is_file() or path.stat().st_size == 0:
+                    raise SystemExit(f"::error::missing or empty model asset: {rel}/{path.name}")
+
+            require_file(model_dir / "config.json")
+            for filename in (
+                "model.safetensors", "model.safetensors.index.json",
+                "pytorch_model.bin", "pytorch_model.bin.index.json",
+            ):
+                weights = model_dir / filename
+                if not weights.is_file():
+                    continue
+                require_file(weights)
+                if filename.endswith(".index.json"):
+                    weight_map = json.loads(weights.read_text()).get("weight_map")
+                    if not isinstance(weight_map, dict) or not weight_map:
+                        raise SystemExit(f"::error::invalid weight index: {rel}/{filename}")
+                    for shard in set(weight_map.values()):
+                        require_file(model_dir / shard)
+                break
+            else:
+                raise SystemExit(f"::error::missing model weights: {rel}")
+            print(f"[assets] model preflight passed: {rel}")
+            CHECK_MODEL
+            done
+            if [ ! -d "${NAS_MODELS_ROOT}/hf_data/gsm8k" ]; then
+              echo "::error::missing NAS dataset asset: hf_data/gsm8k"
+              exit 1
+            fi
+            if [ -e "${HOME}/models" ] || [ -L "${HOME}/models" ]; then
+              echo "::error::~/models already exists; refusing to overwrite"
+              exit 1
+            fi
+            ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
+            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+            mkdir -p "${HOME}/data/gsm8k"
+            ray stop --force
+            python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k" --local_save_dir "${HOME}/data/gsm8k"
+            for split in train test; do
+              if [ ! -s "${HOME}/data/gsm8k/${split}.parquet" ]; then
+                echo "::error::missing or empty preprocessed dataset: gsm8k/${split}.parquet"
+                exit 1
+              fi
+            done
+
+            echo "=== GSM8K: function reward E2E ==="
+            ray stop --force
+            ENGINE=sglang bash tests/special_e2e/ppo_trainer/run_function_reward.sh
+            PPU_SGLANG_GSM8K_E2E
+
+  e2e_ppo_trainer_fsdp-qwen3_5-2b:
+    name: Sail SGLang FSDP Qwen3.5-2B GEO3K (M890 8 cards)
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout verl-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout verl-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run Qwen3.5-2B GEO3K VLM E2E tests
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 8
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ needs.resolve-image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 60
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          container_options: |
+            shm_size: "64Gi"
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          command: |
+            bash <<'PPU_SGLANG_GEO3K_E2E'
+            set -eo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            git config --global --add safe.directory "${PWD}" || true
+            export VERL_USE_UV=0 ENGINE=sglang NUM_GPUS=8
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            export HF_ENDPOINT=https://hf-mirror.com HF_HUB_ENABLE_HF_TRANSFER=0
+            echo "=== environment self-check ==="
+            python --version
+            python -c "import torch; print('torch', torch.__version__); print('device_count', torch.cuda.device_count()); assert torch.cuda.is_available() and torch.cuda.device_count() == 8, 'E2E requires 8 PPU devices'"
+            ppu-smi || echo "[warn] ppu-smi unavailable"
+            python -m pip list
+
+            echo "=== provision local model and dataset assets from NAS ==="
+            if [ -z "${NAS_MODELS_ROOT:-}" ]; then
+              echo "::error::PPU_NAS_MODELS_ROOT secret is not set"
+              exit 1
+            fi
+            for rel in Qwen/Qwen3.5-2B; do
+              python3 - "${NAS_MODELS_ROOT}" "${rel}" <<'CHECK_MODEL'
+            import json
+            import sys
+            from pathlib import Path
+
+            rel = sys.argv[2]
+            model_dir = Path(sys.argv[1]) / rel
+
+            def require_file(path):
+                if not path.is_file() or path.stat().st_size == 0:
+                    raise SystemExit(f"::error::missing or empty model asset: {rel}/{path.name}")
+
+            require_file(model_dir / "config.json")
+            for filename in (
+                "model.safetensors", "model.safetensors.index.json",
+                "pytorch_model.bin", "pytorch_model.bin.index.json",
+            ):
+                weights = model_dir / filename
+                if not weights.is_file():
+                    continue
+                require_file(weights)
+                if filename.endswith(".index.json"):
+                    weight_map = json.loads(weights.read_text()).get("weight_map")
+                    if not isinstance(weight_map, dict) or not weight_map:
+                        raise SystemExit(f"::error::invalid weight index: {rel}/{filename}")
+                    for shard in set(weight_map.values()):
+                        require_file(model_dir / shard)
+                break
+            else:
+                raise SystemExit(f"::error::missing model weights: {rel}")
+            print(f"[assets] model preflight passed: {rel}")
+            CHECK_MODEL
+            done
+            if [ ! -d "${NAS_MODELS_ROOT}/hf_data/hiyouga/geometry3k" ]; then
+              echo "::error::missing NAS dataset asset: hf_data/hiyouga/geometry3k"
+              exit 1
+            fi
+            if [ -e "${HOME}/models" ] || [ -L "${HOME}/models" ]; then
+              echo "::error::~/models already exists; refusing to overwrite"
+              exit 1
+            fi
+            ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
+            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+            mkdir -p "${HOME}/data/geo3k"
+            ray stop --force
+            python3 examples/data_preprocess/geo3k.py --local_dataset_path "${HOME}/models/hf_data/hiyouga/geometry3k/" --local_save_dir "${HOME}/data/geo3k"
+            for split in train test; do
+              if [ ! -s "${HOME}/data/geo3k/${split}.parquet" ]; then
+                echo "::error::missing or empty preprocessed dataset: geo3k/${split}.parquet"
+                exit 1
+              fi
+            done
+
+            echo "=== Qwen3.5-2B GEO3K: function reward VLM E2E ==="
+            ray stop --force
+            TRAIN_FILES=$HOME/data/geo3k/train.parquet VAL_FILES=$HOME/data/geo3k/test.parquet \
+              MAX_PROMPT_LEN=1536 MAX_RESPONSE_LEN=1536 \
+              MODEL_ID=Qwen/Qwen3.5-2B \
+              ADV_ESTIMATOR=grpo RM_PAD=True USE_KL=True \
+              ENGINE=sglang ROLLOUT_MODE=async GPU_MEMORY_UTILIZATION=0.6 ACTOR_FSDP_PARAM_OFFLOAD=True \
+              ACTOR_FSDP_OPTIMIZER_OFFLOAD=True REF_FSDP_PARAM_OFFLOAD=True \
+              bash tests/special_e2e/ppo_trainer/run_function_reward.sh
+            echo "=== Qwen3.5-2B GEO3K: torch fused kernel ==="
+            ray stop --force
+            FUSED_KERNELS=True TRAIN_FILES=$HOME/data/geo3k/train.parquet VAL_FILES=$HOME/data/geo3k/test.parquet \
+              MAX_PROMPT_LEN=1536 MAX_RESPONSE_LEN=1536 \
+              MODEL_ID=Qwen/Qwen3.5-2B \
+              ADV_ESTIMATOR=grpo RM_PAD=True USE_KL=True \
+              ENGINE=sglang ROLLOUT_MODE=async GPU_MEMORY_UTILIZATION=0.6 ACTOR_FSDP_PARAM_OFFLOAD=True \
+              ACTOR_FSDP_OPTIMIZER_OFFLOAD=True REF_FSDP_PARAM_OFFLOAD=True \
+              bash tests/special_e2e/ppo_trainer/run_function_reward.sh
+            echo "=== Qwen3.5-2B GEO3K: triton fused kernel ==="
+            ray stop --force
+            FUSED_KERNELS=True FUSED_KERNEL_BACKEND=triton \
+              TRAIN_FILES=$HOME/data/geo3k/train.parquet VAL_FILES=$HOME/data/geo3k/test.parquet \
+              MAX_PROMPT_LEN=1536 MAX_RESPONSE_LEN=1536 \
+              MODEL_ID=Qwen/Qwen3.5-2B \
+              ADV_ESTIMATOR=grpo RM_PAD=True USE_KL=True \
+              ENGINE=sglang ROLLOUT_MODE=async GPU_MEMORY_UTILIZATION=0.6 ACTOR_FSDP_PARAM_OFFLOAD=True \
+              ACTOR_FSDP_OPTIMIZER_OFFLOAD=True REF_FSDP_PARAM_OFFLOAD=True \
+              bash tests/special_e2e/ppo_trainer/run_function_reward.sh
+            PPU_SGLANG_GEO3K_E2E

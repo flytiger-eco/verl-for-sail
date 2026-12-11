@@ -1,0 +1,59 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: reward_model_vllm_sail
+
+on:
+  push:
+    branches: [main, v0.*, v091-ci-test]
+  pull_request:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "verl/**/*.py"
+      - ".github/workflows/reward_model_vllm_sail.yml"
+      - "tests/experimental/reward_loop/**"
+      - "tests/special_e2e/run_v1_colocate_async_disrm.sh"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  reward_model_vllm:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      # Includes genRM, disRM, both agent reward loops and V1 colocated disRM E2E.
+      - name: Run all upstream vLLM reward model test steps
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: reward_model_vllm.yml
+          job: reward_model_vllm
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '30'

@@ -1,0 +1,66 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: Sail workflow job
+description: Run an upstream workflow test job unchanged in scope on the Sail image
+inputs:
+  workflow:
+    description: Upstream workflow filename
+    required: true
+  job:
+    description: Upstream test job identifier
+    required: true
+  image:
+    description: Published immutable Sail image reference
+    required: true
+  backend:
+    description: Sail image backend
+    required: true
+  host-volumes:
+    description: Cluster host volume mounts
+    required: true
+  models-root:
+    description: Pod-side NAS model store
+    required: true
+  timeout-minutes:
+    description: Cluster scheduling and execution budget
+    required: true
+  nnodes:
+    description: Worker pod count; zero selects single-pod mode
+    default: '0'
+  nproc-per-node:
+    description: PPU cards per worker pod
+    default: '8'
+runs:
+  using: composite
+  steps:
+    - name: Run upstream test job on PPU
+      uses: flytiger-eco/shared-workflows/cluster-task@main
+      with:
+        nnodes: ${{ inputs.nnodes }}
+        nproc_per_node: ${{ inputs.nproc-per-node }}
+        launch_mode: ${{ inputs.nnodes != '0' && 'master' || 'each-node' }}
+        node_selector: board-type=ZW-M890P
+        host_volumes: ${{ inputs.host-volumes }}
+        image: ${{ inputs.image }}
+        namespace: ppu-sched
+        source_dir: /workspace/source
+        timeout_minutes: ${{ inputs.timeout-minutes }}
+        cleanup_policy: always
+        dmesg_policy: on_failure
+        container_options: |
+          shm_size: "64Gi"
+        extra_env: NAS_MODELS_ROOT=${{ inputs.models-root }},SAIL_IMAGE_BACKEND=${{ inputs.backend }}
+        setup_command: |
+          set -eo pipefail
+          cd /workspace/source
+          export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+          export VERL_USE_UV=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+          # Only CI tools are installed; the image's constrained PPU stack is retained.
+          python3 -m pip install -r requirements-test.txt 'PyYAML==6.0.3'
+          python3 -m pip install --no-deps --no-build-isolation -e .
+          python3 scripts/ci/run_sail_workflow.py --workflow '${{ inputs.workflow }}' --job '${{ inputs.job }}' --prepare-only
+        command: |
+          set -eo pipefail
+          cd /workspace/source
+          export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+          python3 scripts/ci/run_sail_workflow.py --workflow '${{ inputs.workflow }}' --job '${{ inputs.job }}'

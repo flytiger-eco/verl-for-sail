@@ -1,0 +1,119 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_v1_separate_async_sail
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "**/*.py"
+      - "!**/*.md"
+      - "!**/*.sh"
+      - "!examples/*trainer*"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "!verl/trainer/fsdp_sft_trainer.py"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/config/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/experimental/separation/**"
+      - "verl/workers/rollout/**"
+      - ".github/workflows/e2e_v1_separate_async_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async.sh"
+      - "examples/data_preprocess/gsm8k.py"
+  pull_request:
+    branches: [main, v0.*, v091-ci-test]
+    paths:
+      - "**/*.py"
+      - "!**/*.md"
+      - "!**/*.sh"
+      - "!examples/**"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "!verl/trainer/fsdp_sft_trainer.py"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/config/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/experimental/separation/**"
+      - "verl/workers/rollout/**"
+      - ".github/workflows/e2e_v1_separate_async_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async.sh"
+      - "examples/data_preprocess/gsm8k.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_v1_separate_async_fsdp2:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run upstream V1 separate_async with FSDP2
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: e2e_v1_separate_async.yml
+          job: e2e_v1_separate_async_fsdp2
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '60'
+  e2e_v1_separate_async_megatron:
+    # Preserve upstream's sequential dependency on the FSDP2 job.
+    needs: [resolve-image, e2e_v1_separate_async_fsdp2]
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+      - if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+        shell: bash
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run upstream V1 separate_async with Megatron
+        uses: ./.github/actions/sail-test
+        with:
+          workflow: e2e_v1_separate_async.yml
+          job: e2e_v1_separate_async_megatron
+          backend: vllm
+          image: ${{ needs.resolve-image.outputs.image }}
+          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+          timeout-minutes: '60'
