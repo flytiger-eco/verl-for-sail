@@ -55,6 +55,15 @@ defaults:
 jobs:
   test:
     name: ppu-test (810E 4 cards)
+    # Security gate (mirrors upstream verl's repository_owner guard): only run
+    # on the owning org's infrastructure, and never execute untrusted fork-PR
+    # code on the internal PPU cluster. Same-repo PRs, branch pushes, and manual
+    # dispatch are trusted; fork PRs are skipped here and must go through a
+    # maintainer-approved path before reaching the cluster.
+    if: >-
+      github.repository_owner == 'flytiger-eco' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
