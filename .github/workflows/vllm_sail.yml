@@ -56,7 +56,9 @@ env:
   # workflow does not hardcode internal storage paths.
   HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
   SOURCE_DIR: /workspace/source
-  NODE_SELECTOR: "board-type=OAM-810E"
+  # Zhenwu-M890 8-card pool (board label as in Megatron-LM-for-sail's PPU CI);
+  # the agent-loop tests need 8 cards, which the 4-card Zhenwu-810E pod lacked.
+  NODE_SELECTOR: "board-type=ZW-M890P"
   # This workflow always tests the SAIL vLLM image.
   IMAGE_BACKEND: vllm
 
@@ -247,7 +249,7 @@ jobs:
   # pod so the gsm8k dataset prepared here stays available to the agent-loop
   # tests (splitting them into separate pods would lose ${HOME}/data).
   vllm:
-    name: vllm-sail (810E 4 cards)
+    name: vllm-sail (Zhenwu-M890 8 cards)
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
@@ -273,17 +275,22 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: "810 run vLLM SAIL test cases"
+      - name: "M890 run vLLM SAIL test cases"
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
-          nproc_per_node: 4
+          nproc_per_node: 8
           node_selector: ${{ env.NODE_SELECTOR }}
           host_volumes: ${{ env.HOST_VOLUMES }}
           image: ${{ needs.resolve-image.outputs.image }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
           timeout_minutes: 360
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          # 8-card Ray/vLLM needs a large /dev/shm (as in Megatron-LM-for-sail).
+          container_options: |
+            shm_size: "64Gi"
           # Pod-side NAS directory holding the pre-provisioned CI model store
           # (repository secret; internal storage paths stay out of this public file).
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
@@ -314,7 +321,7 @@ jobs:
               echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
               exit 1
             fi
-            for rel in Qwen/Qwen3-0.6B Qwen/Qwen2.5-1.5B-Instruct Qwen/Qwen3.5-2B Qwen/Qwen3-30B-A3B-Instruct-2507; do
+            for rel in Qwen/Qwen3-0.6B Qwen/Qwen2.5-1.5B-Instruct Qwen/Qwen3.5-2B; do
               if [ ! -f "${NAS_MODELS_ROOT}/${rel}/config.json" ]; then
                 echo "::error::missing NAS model asset: ${NAS_MODELS_ROOT}/${rel}/config.json"
                 exit 1
@@ -343,7 +350,10 @@ jobs:
             ray stop --force
             python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k" --local_dir "${HOME}/data/gsm8k"
             echo "=== vLLM rollout async agent loop ==="
-            ROLLOUT_NAME=vllm python -m pytest -svvv tests/experimental/agent_loop
+            # standalone_rollout needs 2 nodes x 4 cards (nnodes=2) plus the 30B MoE
+            # weights; a single 8-card pod cannot provide that, so skip it here.
+            ROLLOUT_NAME=vllm python -m pytest -svvv tests/experimental/agent_loop \
+              --ignore=tests/experimental/agent_loop/test_standalone_rollout.py
             echo "=== vLLM agent loop with continuous token ==="
             ray stop --force
             ENABLE_CONTINUOUS_TOKEN=1 ROLLOUT_NAME=vllm python -m pytest -svvv \
@@ -357,7 +367,7 @@ jobs:
   # Mirrors the vllm_checkpoint_engine job in vllm.yml; runs in parallel with
   # the vllm job above (both only need resolve-image).
   vllm_checkpoint_engine:
-    name: vllm-sail checkpoint engine (810E 4 cards)
+    name: vllm-sail checkpoint engine (Zhenwu-M890 4 cards)
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
@@ -383,7 +393,7 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: "810 run vLLM checkpoint engine test cases"
+      - name: "M890 run vLLM checkpoint engine test cases"
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
@@ -394,6 +404,10 @@ jobs:
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
           timeout_minutes: 360
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          container_options: |
+            shm_size: "64Gi"
           # Pod-side NAS directory holding the pre-provisioned CI model store
           # (repository secret; internal storage paths stay out of this public file).
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
