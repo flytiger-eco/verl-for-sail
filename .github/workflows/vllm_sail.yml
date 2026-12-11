@@ -296,6 +296,7 @@ jobs:
             # ("dubious ownership", exit 128); tests that shell out to git
             # need this to pass.
             git config --global --add safe.directory "${PWD}" || true
+            export HF_ENDPOINT=https://hf-mirror.com
             export HF_HUB_ENABLE_HF_TRANSFER=0
             echo "=== environment self-check ==="
             echo "hostname=$(hostname) node=${NODE_NAME:-unknown}"
@@ -304,10 +305,11 @@ jobs:
             ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
 
             echo "=== provision local model assets from NAS ==="
-            # Same asset handoff as ppu_unit_tests.yml: the model store is
-            # pre-provisioned on the NAS; the pod only links it into the ~/models
-            # convention the tests expect, preflights it read-only, and runs fully
-            # offline. Nothing is downloaded at test time.
+            # Link the NAS-provisioned model store into the ~/models convention so
+            # path-based model loads stay local (preflighted read-only). HF env
+            # mirrors vllm.yml (online hf-mirror.com): some CPU tests resolve repo
+            # ids (e.g. a dummy model) and need the online lookup path that
+            # HF_HUB_OFFLINE would break with LocalEntryNotFoundError.
             if [ -z "${NAS_MODELS_ROOT:-}" ]; then
               echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
               exit 1
@@ -327,8 +329,7 @@ jobs:
               exit 1
             fi
             ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
-            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-            echo "~/models -> $(readlink "${HOME}/models") (offline mode)"
+            echo "~/models -> $(readlink "${HOME}/models")"
             # Adapted to the SAIL image: plain python -m pytest instead of uv run.
             # Groups run in order; set -e stops on the first failure.
             echo "=== vLLM CPU unit tests ==="
@@ -402,6 +403,7 @@ jobs:
             set -eo pipefail
             cd "${{ env.SOURCE_DIR }}"
             git config --global --add safe.directory "${PWD}" || true
+            export HF_ENDPOINT=https://hf-mirror.com
             export HF_HUB_ENABLE_HF_TRANSFER=0
             echo "=== environment self-check ==="
             echo "hostname=$(hostname) node=${NODE_NAME:-unknown}"
@@ -409,8 +411,9 @@ jobs:
             ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
 
             echo "=== provision local model assets from NAS ==="
-            # Same asset handoff as ppu_unit_tests.yml: link the NAS-provisioned
-            # model store into ~/models, preflight read-only, run fully offline.
+            # Link the NAS-provisioned model store into ~/models (preflighted
+            # read-only) so path-based loads stay local. HF env mirrors vllm.yml
+            # (online hf-mirror.com) rather than forcing offline.
             if [ -z "${NAS_MODELS_ROOT:-}" ]; then
               echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
               exit 1
@@ -426,8 +429,7 @@ jobs:
               exit 1
             fi
             ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
-            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-            echo "~/models -> $(readlink "${HOME}/models") (offline mode)"
+            echo "~/models -> $(readlink "${HOME}/models")"
             echo "=== vLLM ServerAdapter with checkpoint engine (NCCL) ==="
             ROLLOUT_NAME=vllm python -m pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py
             echo "=== bucketed weight transfer ==="
