@@ -2,20 +2,14 @@
 
 # VERL v0.9.1 PPU Docker Image (Megatron actor + vLLM 0.24.0 rollout)
 #
-# Base image ships the sglang 0.5.17 PPU native stack: torch==2.11.0,
-# triton, NumPy 1.26.4, FlashAttention, FlashInfer, DeepEP, TransformerEngine,
-# sglang-kernel and other PPU wheels. The sglang Python package is removed while
-# preserving these native wheels. TransformerEngine is then upgraded from the base
-# image's 2.5 to 2.16+v0.1.0.ppu2.2.0 (Step 1). vLLM 0.24.0 is built directly from
-# the pinned vllm-for-sail source commit; no prebuilt vLLM wheel or local source
-# patch is used.
-#
-# Build (standalone attachment: only this file needed in build dir):
-#   docker build -f Verl0.9.1_vllm_Dockerfile -t verl-ppu-vllm:v0.9.1 .
-#
-# Multimodal datasets must set: +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
+# Build (build context is the repo root):
+#   docker build -f docker/sail/Dockerfile.sail_091.vllm -t verl-ppu-vllm:v0.9.1 .
 
-FROM pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+ARG BASE_IMAGE=pkg.flytiger-eco.com/docker_release/llm:sdk2.2.0-pytorch2.11.0-ubuntu24.04-cuda13.0-sglang0.5.17-py312-20261001
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="verl-sail-vllm"
+LABEL org.opencontainers.image.description="verl v0.9.1 SAIL image: Megatron actor + vLLM 0.24.0 rollout"
 
 ARG VERL_COMMIT=v0.9.1
 ARG MEGATRON_COMMIT=ba7b5ebce12af60627a80985792a1449ce45f46c
@@ -77,12 +71,6 @@ ENV PIP_CONSTRAINT=/tmp/verl091-ppu-constraints.txt
 # Reuse only the native PPU stack from the sglang image.
 RUN pip uninstall -y sglang
 
-# Upgrade TransformerEngine to 2.16 (must run before verl/vLLM so later resolution
-# keeps it). The index only publishes a ~7KB meta sdist here: its setup.py resolves
-# the matching prebuilt PPU wheel from the artifactory pypi_generic strategy at build
-# time, so no compilation happens. 2.16 imports onnx_export unconditionally in
-# transformer_engine/pytorch/__init__.py, therefore onnx and onnxscript are required
-# runtime deps and --no-deps must NOT be used.
 RUN pip install "transformer_engine==2.16+v0.1.0.ppu2.2.0"
 
 # =====================================================================
@@ -184,8 +172,10 @@ RUN pip install setuptools==80.9.0 packaging==25.0 \
 # 7b. Rust toolchain (vllm-rs frontend is a required artifact on PPU)
 ENV RUSTUP_HOME=/opt/rust/rustup
 ENV CARGO_HOME=/opt/rust/cargo
-ENV RUSTUP_DIST_SERVER=https://rsproxy.cn
-ENV RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+# Official Rust CDN: the rsproxy.cn mirror returns 504 from the GitHub-hosted
+# (US) runners that build this image.
+ENV RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ENV RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
 ENV RUSTUP_USE_CURL=1
 ENV PATH="${CARGO_HOME}/bin:${PATH}"
 
@@ -194,14 +184,9 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL \
     sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none && \
     rm -f /tmp/rustup-init.sh
 
-# crates via rsproxy mirror; git deps via git CLI
+# crates via the official crates.io sparse index (rsproxy.cn 504s from US
+# runners); git deps via git CLI
 COPY <<'CARGO_CFG' ${CARGO_HOME}/config.toml
-[source.crates-io]
-replace-with = "rsproxy-sparse"
-
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
-
 [net]
 retry = 10
 git-fetch-with-cli = true
@@ -217,6 +202,8 @@ RUN git clone --depth 1 --branch ${VLLM_SAIL_BRANCH} \
         https://github.com/flytiger-eco/vllm-for-sail.git /opt/vllm-for-sail && \
     git -C /opt/vllm-for-sail checkout --detach ${VLLM_SAIL_COMMIT}
 
+# Compile parallelism is capped for GitHub-hosted runners (4 cores / 16 GB):
+# MAX_JOBS=64 with NVCC_THREADS=2 OOM-killed the build mid-compilation.
 RUN cd /opt/vllm-for-sail && \
     export PROTOC="$(python3 -c "import protoc, pathlib; print(pathlib.Path(protoc.__file__).resolve().parent / 'data/bin/protoc')")" && \
     (rustup show active-toolchain || \
@@ -228,7 +215,7 @@ RUN cd /opt/vllm-for-sail && \
     pip install --no-deps tokenspeed-mla==0.1.2 && \
     cargo fetch --manifest-path rust/Cargo.toml && \
     UKI_LOGGER_LEVEL=3 VLLM_TARGET_DEVICE=ppu TORCH_CUDA_ARCH_LIST=8.0 \
-        MAX_JOBS=64 NVCC_THREADS=2 CARGO_BUILD_JOBS=32 \
+        MAX_JOBS=4 NVCC_THREADS=1 CARGO_BUILD_JOBS=4 \
         pip install . --no-deps --no-build-isolation --no-cache-dir --force-reinstall -v
 
 # vllm 0.24.0 pins compressed-tensors==0.17.0 (base image ships 0.17.1)
