@@ -7,6 +7,13 @@ on:
     paths:
       - "docker/sail/Dockerfile.sail_091.sglang"
       - ".github/workflows/docker-build-sail-sglang.yml"
+      # Source files copied into the image; rebuild on source-only changes too
+      # so the rolling branch image does not go stale.
+      - "verl/**"
+      - "examples/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "setup.py"
   push:
     branches:
       - "main"
@@ -14,6 +21,13 @@ on:
     paths:
       - "docker/sail/Dockerfile.sail_091.sglang"
       - ".github/workflows/docker-build-sail-sglang.yml"
+      # Source files copied into the image; rebuild on source-only changes too
+      # so the rolling branch image does not go stale.
+      - "verl/**"
+      - "examples/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "setup.py"
   workflow_dispatch:
     inputs:
       base_image:

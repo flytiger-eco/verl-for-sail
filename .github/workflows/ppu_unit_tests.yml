@@ -67,8 +67,8 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    # 240 minutes for image resolution, 360 for the cluster task, and 30 for setup/cleanup.
-    timeout-minutes: 630
+    # 420 minutes for image resolution, 360 for the cluster task, and 30 for setup/cleanup.
+    timeout-minutes: 810
 
     steps:
       - name: Checkout verl-for-sail
@@ -102,7 +102,7 @@ jobs:
       - name: Resolve published test image
         if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
         id: image
-        timeout-minutes: 240
+        timeout-minutes: 420
         uses: actions/github-script@v7
         env:
           # the runner's custom container does not mount the workflow event
@@ -191,8 +191,8 @@ jobs:
               }
             }
             if (build) {
-              // Allow the 180-minute build plus 30 minutes of queueing.
-              const deadline = Date.now() + 210 * 60000;
+              // Allow the 360-minute build plus 30 minutes of queueing.
+              const deadline = Date.now() + 390 * 60000;
               while (build.status !== 'completed' && Date.now() < deadline) {
                 core.info(`waiting for the image build (status ${build.status})`);
                 await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
