@@ -1,0 +1,330 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: cpu_unit_tests_sail
+
+# SAIL/PPU variant of cpu_unit_tests.yml: same trigger logic and test scope
+# (all tests/**/test_*_on_cpu.py via a generated pytest.ini), but execution
+# goes through the internal PPU cluster (image resolution + cluster-task) as
+# in ppu_unit_tests.yml. The upstream volcengine dynamic-runner setup/cleanup
+# jobs are replaced by the shared PPU infrastructure.
+on:
+  # Manual run on the SAIL vLLM image (backend is fixed to vllm).
+  workflow_dispatch:
+  # Trigger logic and scope mirror cpu_unit_tests.yml.
+  push:
+    branches:
+      # TEMP: broadened to v* (as in ppu_unit_tests.yml) so the v091-ci-test
+      # verification branch triggers; restore to main / v0.* for cpu_unit_tests.yml parity.
+      - v*
+  pull_request:
+    branches:
+      - v*
+    paths:
+      - "**/*.py"
+      - "!tests/special_sanity/**"
+      - .github/workflows/cpu_unit_tests_sail.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NAMESPACE: ppu-sched
+  # Internal cluster NAS mounts live in a repository secret so this public
+  # workflow does not hardcode internal storage paths.
+  HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+  SOURCE_DIR: /workspace/source
+  NODE_SELECTOR: "board-type=OAM-810E"
+  # This workflow always tests the SAIL vLLM image (CPU cases are
+  # backend-agnostic; vllm is the canonical SAIL test image).
+  IMAGE_BACKEND: vllm
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cpu_unit_tests:
+    name: cpu-unit-tests-sail (810E 4 cards)
+    # Security gate (mirrors upstream verl's repository_owner guard): only run
+    # on the owning org's infrastructure, and never execute untrusted fork-PR
+    # code on the internal PPU cluster. Same-repo PRs, branch pushes, and manual
+    # dispatch are trusted; fork PRs are skipped here.
+    if: >-
+      github.repository_owner == 'flytiger-eco' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    # 420 minutes for image resolution, 60 for the cluster task, and 30 for setup/cleanup.
+    timeout-minutes: 510
+
+    steps:
+      - name: Checkout verl-for-sail
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wait before retry (checkout)
+        if: steps.checkout.outcome == 'failure'
+        run: sleep 15
+
+      - name: Checkout verl-for-sail (retry)
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check sail Dockerfile presence
+        id: has_dockerfile
+        run: |
+          DOCKERFILE="docker/sail/Dockerfile.sail_091.${IMAGE_BACKEND}"
+          if test -f "${DOCKERFILE}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "CPU SAIL tests skipped: ${DOCKERFILE} is absent; no tests were run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Resolve published test image
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        id: image
+        timeout-minutes: 420
+        uses: actions/github-script@v7
+        env:
+          # the runner's custom container does not mount the workflow event
+          # file (GITHUB_EVENT_PATH is absent), so context.payload is
+          # unavailable; pass the event context through step env, which is
+          # evaluated on the runner side before the container starts
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_BACKEND: ${{ env.IMAGE_BACKEND }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const eventName = process.env.EVENT_NAME;
+            const eventSha = process.env.EVENT_SHA;
+            const refName = process.env.REF_NAME;
+            const headSha = process.env.PR_HEAD_SHA;
+            const headRef = process.env.PR_HEAD_REF;
+            const prNum = process.env.PR_NUMBER;
+            const headRepo = process.env.PR_HEAD_REPO;
+            const baseRepo = process.env.BASE_REPO;
+            const baseRef = process.env.BASE_REF;
+            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
+            const isFork = isPR && headRepo !== baseRepo;
+            const matchesPR = r =>
+              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
+              (r.pull_requests || []).some(p => p.number === Number(prNum));
+            const backend = process.env.IMAGE_BACKEND || 'vllm';
+            const publicationName = `verl-sail-${backend}-image-publication`;
+            const workflow = { ...context.repo, workflow_id: `docker-build-sail-${backend}.yml`, per_page: 100 };
+
+            async function publishedImage(run) {
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...context.repo, run_id: run.id, per_page: 100,
+              });
+              const artifact = artifacts.find(a =>
+                a.name === `${publicationName}-${run.run_attempt}` && !a.expired);
+              if (!artifact) return null;
+              const { data } = await github.rest.actions.downloadArtifact({
+                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
+              });
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
+              let publication;
+              try {
+                const archive = path.join(dir, 'publication.zip');
+                fs.writeFileSync(archive, Buffer.from(data));
+                publication = JSON.parse(execFileSync('unzip', [
+                  '-p', archive, `${publicationName}.json`,
+                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
+              } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+              }
+              if (publication.published !== true) return null;
+              if (typeof publication.image !== 'string' ||
+                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
+                throw new Error(`invalid published image reference in build ${run.id}`);
+              }
+              return publication.image;
+            }
+
+            const testSha = isPR ? headSha : eventSha;
+            if (!testSha) {
+              core.setFailed('missing commit context; cannot select a published image');
+              return;
+            }
+            let build = null;
+            // Fork builds cannot publish, so waiting for them cannot provide a test image.
+            for (let i = 0; !isFork && i < 20 && !build; i++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...workflow, head_sha: testSha, event: eventName,
+              });
+              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
+                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
+              if (!build) {
+                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
+                await new Promise(r => setTimeout(r, 30000));
+              }
+            }
+            if (build) {
+              // Allow the 360-minute build plus 30 minutes of queueing.
+              const deadline = Date.now() + 390 * 60000;
+              while (build.status !== 'completed' && Date.now() < deadline) {
+                core.info(`waiting for the image build (status ${build.status})`);
+                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...context.repo, run_id: build.id,
+                });
+                build = run;
+              }
+              if (build.status !== 'completed') {
+                core.setFailed('timed out waiting for the image build');
+                return;
+              }
+              if (build.conclusion !== 'success') {
+                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
+                return;
+              }
+              const image = await publishedImage(build);
+              if (image) {
+                core.setOutput('image', image);
+                core.info(`image build published ${image}`);
+                return;
+              }
+              core.info('image build did not record a published image; checking earlier builds');
+            }
+
+            const scopes = [];
+            if (isPR && !isFork) scopes.push({ branch: headRef, accepts: matchesPR });
+            scopes.push({
+              branch: isPR ? baseRef : refName,
+              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
+                r.head_repository?.full_name === baseRepo,
+            });
+            for (const { branch, accepts } of scopes) {
+              for await (const { data: runs } of github.paginate.iterator(
+                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
+              )) {
+                for (const run of runs) {
+                  if (!accepts(run) || run.id === build?.id) continue;
+                  const image = await publishedImage(run);
+                  if (!image) continue;
+                  core.setOutput('image', image);
+                  core.info(`using published image from build ${run.id}: ${image}`);
+                  return;
+                }
+              }
+            }
+            core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);
+
+      - name: "810 run CPU SAIL test cases"
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          nnodes: 0
+          nproc_per_node: 4
+          node_selector: ${{ env.NODE_SELECTOR }}
+          host_volumes: ${{ env.HOST_VOLUMES }}
+          image: ${{ steps.image.outputs.image }}
+          namespace: ${{ env.NAMESPACE }}
+          source_dir: ${{ env.SOURCE_DIR }}
+          timeout_minutes: 60
+          # Pod-side NAS directory holding the pre-provisioned CI model store
+          # (repository secret; internal storage paths stay out of this public file).
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+
+          command: |
+            bash <<'PPU_CPU_SAIL_TEST'
+            set -eo pipefail
+            cd "${{ env.SOURCE_DIR }}"
+            # git in the pod sees the unpacked checkout as a foreign owner
+            # ("dubious ownership", exit 128); tests that shell out to git
+            # need this to pass.
+            git config --global --add safe.directory "${PWD}" || true
+            # HF env mirrors cpu_unit_tests.yml (online hf-mirror.com): some CPU
+            # tests resolve repo ids and need the online lookup path that
+            # HF_HUB_OFFLINE would break with LocalEntryNotFoundError.
+            export HF_ENDPOINT=https://hf-mirror.com
+            export HF_HUB_ENABLE_HF_TRANSFER=0
+            export TORCH_COMPILE_DISABLE=1
+            export TORCHINDUCTOR_DISABLE=1
+            echo "=== environment self-check ==="
+            echo "hostname=$(hostname) node=${NODE_NAME:-unknown}"
+            python --version
+            (cd /tmp && python -c "import torch; print('torch', torch.__version__, torch.__file__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())") || true
+            ppu-smi || echo "[warn] ppu-smi unavailable; check PPU device allocation of the pod"
+
+            echo "=== provision local model assets from NAS ==="
+            # Megatron-style asset handoff: the model store is pre-provisioned on
+            # the NAS; the pod only links it into the ~/models convention the tests
+            # expect and preflights it read-only. Model loads stay local; the HF
+            # env above remains online for repo-id lookups only.
+            if [ -z "${NAS_MODELS_ROOT:-}" ]; then
+              echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
+              exit 1
+            fi
+            for rel in \
+              Qwen/Qwen2.5-0.5B \
+              Qwen/Qwen2.5-0.5B-Instruct \
+              Qwen/Qwen3-0.6B \
+              Qwen/Qwen3.5-0.8B \
+              Qwen/Qwen2-VL-2B-Instruct \
+              Qwen/Qwen3-VL-2B-Instruct \
+              deepseek-ai/deepseek-coder-1.3b-instruct \
+              openai/gpt-oss-20b; do
+              if [ ! -f "${NAS_MODELS_ROOT}/${rel}/config.json" ]; then
+                echo "::error::missing NAS model asset: ${NAS_MODELS_ROOT}/${rel}/config.json"
+                exit 1
+              fi
+            done
+            for rel in hf_data/gsm8k hf_data/hiyouga/geometry3k; do
+              if [ ! -d "${NAS_MODELS_ROOT}/${rel}" ]; then
+                echo "::error::missing NAS dataset asset: ${NAS_MODELS_ROOT}/${rel}"
+                exit 1
+              fi
+            done
+            if [ -e "${HOME}/models" ] || [ -L "${HOME}/models" ]; then
+              echo "::error::${HOME}/models already exists; refusing to overwrite"
+              exit 1
+            fi
+            ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
+            echo "~/models -> $(readlink "${HOME}/models")"
+
+            echo "=== prepare datasets ==="
+            # Same preprocessing as cpu_unit_tests.yml; raw data comes from the
+            # NAS store, outputs land in ~/data/{gsm8k,geo3k} (script defaults)
+            # where test_rl_dataset_on_cpu.py expects them.
+            python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k"
+            python3 examples/data_preprocess/geo3k.py --local_dataset_path "${HOME}/models/hf_data/hiyouga/geometry3k"
+
+            echo "=== run CPU unit tests ==="
+            # The SAIL image ships pytest but not pytest-asyncio (the ppu UT log
+            # shows Unknown pytest.mark.asyncio); many *_on_cpu.py cases are
+            # async def and need the plugin plus --asyncio-mode=auto, exactly as
+            # cpu_unit_tests.yml runs them through uv.
+            python -c "import pytest_asyncio" 2>/dev/null || pip install pytest-asyncio
+            # Same collection trick as cpu_unit_tests.yml: a generated pytest.ini
+            # restricts collection to the *_on_cpu.py suffix across tests/.
+            echo '[pytest]' > pytest.ini
+            echo 'python_files = *_on_cpu.py' >> pytest.ini
+            python -m pytest -s -x --asyncio-mode=auto tests/
+            echo "[ppu-cpu-sail] CPU test groups passed"
+            PPU_CPU_SAIL_TEST
