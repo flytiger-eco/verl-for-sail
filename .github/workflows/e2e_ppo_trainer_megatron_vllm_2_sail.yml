@@ -92,7 +92,7 @@ jobs:
                 echo "[sail-diagnostics] workload failed: exit=${status}"
                 timeout 15 ps -eo pid,ppid,stat,etime,comm
                 timeout 15 asys sessions list
-                for log in /tmp/verl-sail-asys/lifecycle.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/runtime_env_agent.log /tmp/ray/session_latest/logs/worker-*.err; do
+                for log in /tmp/verl-sail-asys/session-*.evidence /tmp/verl-sail-asys/lifecycle.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/runtime_env_agent.log /tmp/ray/session_latest/logs/worker-*.err; do
                   [[ ! -f "$log" ]] || { echo "[sail-diagnostics] ${log}"; tail -n 60 "$log"; }
                 done
               fi
@@ -272,6 +272,18 @@ jobs:
               pid = os.getpid()
               token = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
               session = f"sail-ci-{pid}-{token}"
+              context = {
+                  "pid": pid, "ppid": os.getppid(), "session": session,
+                  "environment": {key: os.environ.get(key) for key in (
+                      "CUDA_VISIBLE_DEVICES", "LD_PRELOAD", "PYTHONPATH",
+                      "NVTX_INJECTION64_PATH",
+                  )},
+                  # Record unknown injection names only, never arbitrary environment values.
+                  "injection_keys": sorted(key for key in os.environ if any(
+                      marker in key.upper() for marker in ("ASYS", "ASIGHT", "NSIGHT", "INJECT")
+                  )),
+              }
+              print(f"[asys-launch-context] {json.dumps(context)}", file=sys.stderr, flush=True)
               Path(f"/tmp/verl-sail-asys/session-{pid}-{token}.json").write_text(json.dumps({
                   "pid": pid, "token": token, "session": session,
               }))
@@ -325,6 +337,7 @@ jobs:
           deadline = time.monotonic() + 7500
           exited = {}
           attempts = {}
+          observations = {}
           while time.monotonic() < deadline:
               for record in root.glob("session-*.json"):
                   try:
@@ -340,6 +353,29 @@ jobs:
                       try:
                           fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
                           if fields[19] == token and fields[0] != "Z":
+                              # Observe before Ray's registration deadline, without touching the process.
+                              age = time.monotonic() - observations.setdefault(record, (time.monotonic(), -1))[0]
+                              phase = sum(age >= threshold for threshold in (20, 45, 60))
+                              if observations[record][1] != phase:
+                                  observations[record] = (observations[record][0], phase)
+                                  try:
+                                      children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                                      processes = []
+                                      for candidate in [str(pid)] + children[:16]:
+                                          proc = Path("/proc") / candidate
+                                          try:
+                                              stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+                                              processes.append({
+                                                  "pid": int(candidate), "ppid": int(stat[1]), "state": stat[0],
+                                                  "comm": (proc / "comm").read_text().strip(),
+                                                  "wchan": (proc / "wchan").read_text().strip(),
+                                              })
+                                          except OSError:
+                                              continue
+                                      with record.with_suffix(".evidence").open("a") as evidence:
+                                          evidence.write(json.dumps({"session": data["session"], "phase": phase, "processes": processes}) + "\n")
+                                  except OSError as error:
+                                      print(f"[asys-evidence] {error}", flush=True)
                               exited.pop(record, None)
                               continue
                       except FileNotFoundError:
