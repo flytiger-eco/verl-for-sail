@@ -92,8 +92,13 @@ jobs:
                 echo "[sail-diagnostics] workload failed: exit=${status}"
                 timeout 15 ps -eo pid,ppid,stat,etime,comm
                 timeout 15 asys sessions list
-                for log in /tmp/verl-sail-asys/session-*.startup /tmp/verl-sail-asys/session-*.evidence /tmp/verl-sail-asys/lifecycle.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/runtime_env_agent.log /tmp/ray/session_latest/logs/worker-*.err; do
-                  [[ ! -f "$log" ]] || { echo "[sail-diagnostics] ${log}"; tail -n 60 "$log"; }
+                for log in /tmp/verl-sail-asys/session-*.startup /tmp/verl-sail-asys/session-*.evidence /tmp/verl-sail-asys/lifecycle.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/raylet.out /tmp/ray/session_latest/logs/runtime_env_agent.log /tmp/ray/session_latest/logs/worker-*.err /tmp/ray/session_latest/logs/worker-*.out /tmp/ray/session_latest/logs/python-core-worker-*.log; do
+                  if [[ -f "$log" && -s "$log" ]]; then
+                    echo "[sail-diagnostics] ${log}: first 60 lines"
+                    head -n 60 "$log"
+                    echo "[sail-diagnostics] ${log}: last 200 lines"
+                    tail -n 200 "$log"
+                  fi
                 done
               fi
               exit "$status"
@@ -597,8 +602,13 @@ jobs:
                 set +e
                 echo "[collective-diagnostics] workload failed: exit=${status}"
                 timeout 15 ps -eo pid,ppid,stat,etime,comm
-                for log in /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/worker-*.err; do
-                  [[ ! -f "$log" ]] || { echo "[collective-diagnostics] ${log}"; tail -n 120 "$log"; }
+                for log in /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/raylet.out /tmp/ray/session_latest/logs/worker-*.err /tmp/ray/session_latest/logs/worker-*.out /tmp/ray/session_latest/logs/python-core-worker-*.log; do
+                  if [[ -f "$log" && -s "$log" ]]; then
+                    echo "[collective-diagnostics] ${log}: first 60 lines"
+                    head -n 60 "$log"
+                    echo "[collective-diagnostics] ${log}: last 200 lines"
+                    tail -n 200 "$log"
+                  fi
                 done
               fi
               exit "$status"
