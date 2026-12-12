@@ -267,14 +267,18 @@ jobs:
           digest = hashlib.md5(identity.encode(), usedforsecurity=False).hexdigest()[:6]
           prefix = f"ppu-{owner}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{readable}"
           resource = prefix[:45].rstrip("-") + "-" + digest
-          kubectl = shutil.which("kubectl") or "/opt/bin/kubectl"
+          # Match cluster-task's cluster-provided client and authentication fallback.
+          kubectl = "/opt/bin/kubectl" if os.access("/opt/bin/kubectl", os.X_OK) else shutil.which("kubectl")
+          if not kubectl:
+              raise SystemExit("[pod-watch] no kubectl client is available")
           namespace = os.environ["NAMESPACE"]
           stop = Path(os.environ["RUNNER_TEMP"]) / "sail-pod-watch.stop"
           print(f"[pod-watch] namespace={namespace} ppu-job={resource}", flush=True)
 
           def query(arguments):
               result = subprocess.run(
-                  [kubectl, "--request-timeout=8s", "-n", namespace] + arguments,
+                  # kubectl needs its default timeout for in-cluster authentication fallback.
+                  [kubectl, "-n", namespace] + arguments,
                   capture_output=True, text=True, timeout=12,
               )
               if result.returncode:
@@ -320,12 +324,14 @@ jobs:
                   time.sleep(1)
           print("[pod-watch] stopped", flush=True)
           POD_WATCH
-          if ! command -v kubectl >/dev/null 2>&1; then
-            test -x /opt/bin/kubectl
+          if [[ -x /opt/bin/kubectl ]]; then
             export PATH="/opt/bin:${PATH}"
+          elif ! command -v kubectl >/dev/null 2>&1; then
+            echo "::warning::Pod startup evidence has no kubectl client; workload scope is unchanged"
+            exit 0
           fi
           for resource in pods events; do
-            if [[ "$(kubectl --request-timeout=10s auth can-i list "${resource}" -n "${NAMESPACE}")" != yes ]]; then
+            if [[ "$(timeout 15 kubectl auth can-i list "${resource}" -n "${NAMESPACE}")" != yes ]]; then
               echo "::warning::Pod startup evidence cannot list ${resource}; workload scope is unchanged"
             fi
           done
