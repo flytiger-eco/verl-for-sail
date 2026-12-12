@@ -327,7 +327,7 @@ jobs:
             help_text = help_result.stdout + help_result.stderr
             print(help_text, flush=True)
             help_result.check_returncode()
-            for option in ("hggc-memory-usage", "capture-range", "capture-range-end", "kill", "wait", "output"):
+            for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output"):
                 if f"--{option}" not in help_text:
                     raise SystemExit(f"asys profile lacks required option: {option}")
 
@@ -391,11 +391,11 @@ jobs:
                     value = options["cuda-memory-usage"]
                     if value not in ("true", "false"):
                         raise ValueError("cuda-memory-usage must be true or false")
-                    command += ["--hggc-memory-usage", value]
+                    command += ["--hggc-memory-usage", "device" if value == "true" else "none"]
                 if "cuda-graph-trace" in options:
                     if options["cuda-graph-trace"] != "graph":
                         raise ValueError("Only the CI's graph tracing mode can be adapted")
-                    print("[warn] asys CI adaptation: graph granularity has no equivalent; using native HGGC tracing", file=sys.stderr)
+                    command += ["--hggc-graph-trace", "graph"]
                 capture = options.get("capture-range", "none")
                 if capture not in ("none", "cudaProfilerApi"):
                     raise ValueError(f"Unsupported capture range: {capture}")
@@ -431,12 +431,14 @@ jobs:
                         "-o", "/tmp/ray/logs/nsight/worker_process_%p", "python", "-m", "trainer",
                     ])
                 assert command == [
-                    "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "true",
-                    "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
+                    "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "device",
+                    "--hggc-graph-trace", "graph", "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
                     "--kill", "none", "--wait", "primary", "--output",
                     "/tmp/ray/logs/nsight/worker_process_%p.worker", "python", "-m", "trainer",
                 ]
-                assert "UCX" in warnings.getvalue() and "graph granularity" in warnings.getvalue()
+                assert "UCX" in warnings.getvalue()
+                disabled_memory = translate(["profile", "--cuda-memory-usage=false", "python"])
+                assert disabled_memory[disabled_memory.index("--hggc-memory-usage") + 1] == "none"
                 probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '\"\"'])
                 assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '\"\"']
                 controller = translate(["profile", "--output=worker_process_%p", "--", "python", "--trace=cuda"])
@@ -458,13 +460,18 @@ jobs:
                         raise AssertionError(f"Invalid invocation accepted: {invalid}")
                 from unittest.mock import patch
 
-                with contextlib.redirect_stderr(io.StringIO()), patch("os.execv") as execute:
+                with contextlib.redirect_stderr(io.StringIO()), patch("os.execv") as execute, patch("os.dup2") as redirect:
                     main(["profile", "--capture-range=cudaProfilerApi", "python", "-m", "trainer"])
                     assert execute.call_args.args[0] == ASYS_EXECUTABLE
                     assert execute.call_args.args[1][-3:] == ["python", "-m", "trainer"]
                     execute.reset_mock()
                     main(["--version"])
                     execute.assert_called_once_with(ASYS_EXECUTABLE, [ASYS_EXECUTABLE, "--version"])
+                    redirect.assert_not_called()
+                    execute.reset_mock()
+                    main(["profile", "-o", "/tmp/empty", "python", "-c", '""'])
+                    redirect.assert_called_once_with(2, 1)
+                    assert execute.call_args.args[1][-3:] == ["python", "-c", '""']
                     execute.reset_mock()
                     try:
                         main(["profile", "--unknown=true", "python"])
@@ -487,6 +494,9 @@ jobs:
                         command = [ASYS_EXECUTABLE] + translate(argv)
                     except ValueError as error:
                         raise SystemExit(f"[asys] {error}") from error
+                if "--output" in command and Path(command[command.index("--output") + 1]).name == "empty":
+                    # Ray prefers stderr on probe failure; include Asight's stdout diagnostics.
+                    os.dup2(2, 1)
                 print(f"[asys] launching real collector: {command!r}", file=sys.stderr, flush=True)
                 # exec preserves signals and the collector's exit status for Ray.
                 os.execv(ASYS_EXECUTABLE, command)
