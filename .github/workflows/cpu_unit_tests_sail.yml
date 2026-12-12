@@ -238,6 +238,100 @@ jobs:
             }
             core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);
 
+      - name: Capture scoped Pod startup evidence before cleanup
+        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        shell: bash
+        env:
+          PPU_RUNNER_NAME: ${{ runner.name }}
+          PPU_JOB_NAME: ${{ github.job }}
+        run: |
+          set -eo pipefail
+          cat > "${RUNNER_TEMP}/sail-pod-watch.py" <<'POD_WATCH'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          def sanitize(value):
+              return re.sub(r"[^a-z0-9-]", "-", value.lower()).strip("-")
+
+          owner = sanitize(os.environ["GITHUB_REPOSITORY_OWNER"])[:20].rstrip("-")
+          job = os.environ["PPU_JOB_NAME"]
+          readable = sanitize(job)[:20].rstrip("-")
+          identity = f"{os.environ['PPU_RUNNER_NAME']}\n{job}\n\n"
+          digest = hashlib.md5(identity.encode(), usedforsecurity=False).hexdigest()[:6]
+          prefix = f"ppu-{owner}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{readable}"
+          resource = prefix[:45].rstrip("-") + "-" + digest
+          kubectl = shutil.which("kubectl") or "/opt/bin/kubectl"
+          namespace = os.environ["NAMESPACE"]
+          stop = Path(os.environ["RUNNER_TEMP"]) / "sail-pod-watch.stop"
+          print(f"[pod-watch] namespace={namespace} ppu-job={resource}", flush=True)
+
+          def query(arguments):
+              result = subprocess.run(
+                  [kubectl, "--request-timeout=8s", "-n", namespace] + arguments,
+                  capture_output=True, text=True, timeout=12,
+              )
+              if result.returncode:
+                  raise RuntimeError(result.stderr.strip())
+              return json.loads(result.stdout)
+
+          deadline = time.monotonic() + 3900
+          previous = {}
+          last_events = {}
+          while not stop.exists() and time.monotonic() < deadline:
+              try:
+                  pods = query(["get", "pods", "-l", f"ppu-job={resource}", "-o", "json"])
+                  for pod in pods["items"]:
+                      metadata = pod["metadata"]
+                      uid = metadata["uid"]
+                      summary = {
+                          "pod": metadata["name"], "uid": uid,
+                          "node": pod["spec"].get("nodeName"),
+                          "status": pod.get("status", {}),
+                      }
+                      serialized = json.dumps(summary, sort_keys=True)
+                      changed = previous.get(uid) != serialized
+                      if changed:
+                          print("[pod-watch] " + serialized, flush=True)
+                          previous[uid] = serialized
+                      if changed or time.monotonic() - last_events.get(uid, 0) > 60:
+                          events = query([
+                              "get", "events", "--field-selector", f"involvedObject.uid={uid}",
+                              "-o", "json",
+                          ])
+                          for event in events["items"]:
+                              print("[pod-event] " + json.dumps({
+                                  key: event.get(key) for key in (
+                                      "type", "reason", "message", "count", "firstTimestamp", "lastTimestamp",
+                                  )
+                              }), flush=True)
+                          last_events[uid] = time.monotonic()
+              except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
+                  print(f"[pod-watch] diagnostic query failed: {error}", flush=True)
+              for _ in range(10):
+                  if stop.exists():
+                      break
+                  time.sleep(1)
+          print("[pod-watch] stopped", flush=True)
+          POD_WATCH
+          if ! command -v kubectl >/dev/null 2>&1; then
+            test -x /opt/bin/kubectl
+            export PATH="/opt/bin:${PATH}"
+          fi
+          for resource in pods events; do
+            if [[ "$(kubectl --request-timeout=10s auth can-i list "${resource}" -n "${NAMESPACE}")" != yes ]]; then
+              echo "::warning::Pod startup evidence cannot list ${resource}; workload scope is unchanged"
+            fi
+          done
+          RUNNER_TRACKING_ID= nohup python3 -u "${RUNNER_TEMP}/sail-pod-watch.py" \
+            > "${RUNNER_TEMP}/sail-pod-watch.log" 2>&1 < /dev/null &
+
       - name: "810 run CPU SAIL test cases"
         if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
         uses: flytiger-eco/shared-workflows/cluster-task@main
@@ -250,6 +344,7 @@ jobs:
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
           timeout_minutes: 60
+          dmesg_policy: on_failure
           # Pod-side NAS directory holding the pre-provisioned CI model store
           # (repository secret; internal storage paths stay out of this public file).
           extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
@@ -391,3 +486,13 @@ jobs:
             CPU_PYTEST
             echo "[ppu-cpu-sail] CPU test groups passed"
             PPU_CPU_SAIL_TEST
+
+      - name: Print preserved Pod startup evidence
+        if: always()
+        shell: bash
+        run: |
+          touch "${RUNNER_TEMP}/sail-pod-watch.stop"
+          if [ -f "${RUNNER_TEMP}/sail-pod-watch.log" ]; then
+            sleep 2
+            cat "${RUNNER_TEMP}/sail-pod-watch.log"
+          fi

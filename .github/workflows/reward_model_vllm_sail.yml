@@ -57,9 +57,76 @@ jobs:
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
           printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "${GITHUB_WORKSPACE}/.sail-pytest-constraints.txt"
+      - name: Stage Pod-local TCPStore ownership evidence
+        shell: bash
+        run: |
+          set -eo pipefail
+          cat > "${GITHUB_WORKSPACE}/.sail-reward-sockets.py" <<'SOCKET_WATCH'
+          import fcntl
+          import shutil
+          import subprocess
+          import time
+          from pathlib import Path
+
+          root = Path('/tmp/verl-sail-reward')
+          root.mkdir(exist_ok=True)
+          lock = (root / 'sockets.lock').open('w')
+          try:
+              fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          except BlockingIOError:
+              raise SystemExit(0)
+          ss = shutil.which('ss')
+          if not ss:
+              raise SystemExit('[reward-sockets] ss is unavailable')
+          help_result = subprocess.run([ss, '--help'], capture_output=True, text=True, timeout=10)
+          commands = [[ss, '-tanp']]
+          if '--bound-inactive' in help_result.stdout + help_result.stderr:
+              commands.append([ss, '-tanp', '--bound-inactive'])
+          deadline = time.monotonic() + 2100
+          previous = None
+          while time.monotonic() < deadline:
+              try:
+                  snapshots = []
+                  for command in commands:
+                      result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                      snapshots.append(f'{command!r} exit={result.returncode}\n{result.stdout}{result.stderr}')
+                  snapshot = '\n'.join(snapshots)
+                  if snapshot != previous:
+                      print(f'[reward-sockets] time={time.time():.3f}\n{snapshot}', flush=True)
+                      previous = snapshot
+              except (OSError, subprocess.TimeoutExpired) as error:
+                  print(f'[reward-sockets] {error}', flush=True)
+              time.sleep(5)
+          SOCKET_WATCH
+          cat > "${GITHUB_WORKSPACE}/.sail-reward-shell-env.sh" <<'REWARD_ENV'
+          if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
+            export RAY_DEDUP_LOGS=0
+            mkdir -p /tmp/verl-sail-reward
+            python3 -u /workspace/source/.sail-reward-sockets.py \
+              >> /tmp/verl-sail-reward/sockets.log 2>&1 < /dev/null &
+            sail_reward_diagnostics() {
+              status=$?
+              trap - EXIT
+              if [[ "$status" != 0 ]]; then
+                set +e
+                echo "[reward-diagnostics] workload failed: exit=${status}"
+                timeout 15 ps -eo pid,ppid,stat,etime,comm
+                timeout 15 ss -tanp
+                for log in /tmp/verl-sail-reward/sockets.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/worker-*.err; do
+                  [[ ! -f "$log" ]] || { echo "[reward-diagnostics] ${log}"; tail -n 200 "$log"; }
+                done
+              fi
+              exit "$status"
+            }
+            trap sail_reward_diagnostics EXIT
+          fi
+          REWARD_ENV
+          bash -n "${GITHUB_WORKSPACE}/.sail-reward-shell-env.sh"
       # Includes genRM, disRM, both agent reward loops and V1 colocated disRM E2E.
       - name: Run all upstream vLLM reward model test steps
         uses: ./.github/actions/sail-test
+        env:
+          BASH_ENV: /workspace/source/.sail-reward-shell-env.sh
         with:
           workflow: reward_model_vllm.yml
           job: reward_model_vllm
