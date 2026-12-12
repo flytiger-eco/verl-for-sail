@@ -3,6 +3,7 @@
 name: e2e_ppo_trainer_megatron_vllm_2_sail
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, v0.*, v091-ci-test]
     paths:

@@ -3,6 +3,7 @@
 name: e2e_ppo_trainer_megatron_sglang_sail
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
