@@ -327,7 +327,7 @@ jobs:
             help_text = help_result.stdout + help_result.stderr
             print(help_text, flush=True)
             help_result.check_returncode()
-            for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output"):
+            for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output", "force-overwrite"):
                 if f"--{option}" not in help_text:
                     raise SystemExit(f"asys profile lacks required option: {option}")
 
@@ -413,7 +413,10 @@ jobs:
                 command += ["--kill", "none", "--wait", "primary"]
                 output = options.get("output", "worker_process_%p")
                 # Ray's real startup probe keeps its name; never fabricate an nsys report.
-                if Path(output).name != "empty":
+                if Path(output).name == "empty":
+                    # Ray repeats its startup probe; only probe reports may be overwritten.
+                    command += ["--force-overwrite", "true"]
+                else:
                     output += ".worker" if capture == "cudaProfilerApi" else ".controller"
                 command += ["--output", output]
                 return command + application
@@ -441,6 +444,8 @@ jobs:
                 assert disabled_memory[disabled_memory.index("--hggc-memory-usage") + 1] == "none"
                 probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '\"\"'])
                 assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '\"\"']
+                assert probe[probe.index("--force-overwrite") + 1] == "true"
+                assert "--force-overwrite" not in command
                 controller = translate(["profile", "--output=worker_process_%p", "--", "python", "--trace=cuda"])
                 assert controller[-3:] == ["worker_process_%p.controller", "python", "--trace=cuda"]
                 for invalid in (

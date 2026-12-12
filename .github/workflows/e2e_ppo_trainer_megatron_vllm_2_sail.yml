@@ -104,7 +104,7 @@ jobs:
           help_text = result.stdout + result.stderr
           print(help_text, flush=True)
           result.check_returncode()
-          for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output"):
+          for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output", "force-overwrite"):
               if f"--{option}" not in help_text:
                   raise SystemExit(f"asys profile lacks required option: {option}")
 
@@ -189,7 +189,10 @@ jobs:
               command += ["--kill", "none", "--wait", "primary"]
               output = options.get("output", "worker_process_%p")
               # Ray's real startup probe keeps its name; no fake report is created.
-              if Path(output).name != "empty":
+              if Path(output).name == "empty":
+                  # Ray repeats its startup probe; only probe reports may be overwritten.
+                  command += ["--force-overwrite", "true"]
+              else:
                   output += ".worker" if capture == "cudaProfilerApi" else ".controller"
               command += ["--output", output]
               return command + application
@@ -211,9 +214,10 @@ jobs:
               ]
               disabled_memory = translate(["profile", "--cuda-memory-usage=false", "python"])
               assert disabled_memory[disabled_memory.index("--hggc-memory-usage") + 1] == "none"
-              assert translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '""'])[-5:] == [
-                  "--output", "/tmp/empty", "python", "-c", '""',
-              ]
+              probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '""'])
+              assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '""']
+              assert probe[probe.index("--force-overwrite") + 1] == "true"
+              assert "--force-overwrite" not in translated
               for invalid in (
                   [], ["stats"], ["profile"], ["profile", "--unknown=true", "python"],
                   ["profile", "-o"], ["profile", "-t", "cuda", "--trace=nvtx", "python"],
