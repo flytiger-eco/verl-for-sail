@@ -322,11 +322,13 @@ jobs:
                 raise SystemExit("asys executable is missing")
             subprocess.run([asys, "--version"], check=True, timeout=30)
             help_result = subprocess.run(
-                [asys, "profile", "-h"], capture_output=True, text=True, check=True, timeout=30
+                [asys, "--help", "profile"], capture_output=True, text=True, timeout=30
             )
             help_text = help_result.stdout + help_result.stderr
+            print(help_text, flush=True)
+            help_result.check_returncode()
             for option in ("hggc-memory-usage", "capture-range", "capture-range-end", "kill", "wait", "output"):
-                if option not in help_text:
+                if f"--{option}" not in help_text:
                     raise SystemExit(f"asys profile lacks required option: {option}")
 
             wrapper = r'''import os

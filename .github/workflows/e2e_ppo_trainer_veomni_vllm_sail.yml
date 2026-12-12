@@ -72,9 +72,41 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+      - name: Stage the upstream VeOmni Transformers overlay
+        shell: bash
+        run: |
+          set -eo pipefail
+          cat > "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh" <<'VEOMNI_ENV'
+          if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -f /workspace/source/requirements-test.txt ]]; then
+            overlay=/tmp/verl-sail-veomni-transformers
+            if [[ ! -f "${overlay}/.ready" ]]; then
+              mkdir -p "${overlay}" || exit "$?"
+              command python3 -m pip install --no-deps --target "${overlay}" 'transformers==5.5.3' || exit "$?"
+              PYTHONPATH="${overlay}${PYTHONPATH:+:${PYTHONPATH}}" command python3 - <<'CHECK_VEOMNI'
+          import inspect
+          import importlib.metadata as metadata
+          from transformers.masking_utils import create_causal_mask
+
+          assert metadata.version("transformers") == "5.5.3"
+          assert metadata.version("veomni") == "0.1.11"
+          assert "cache_position" in inspect.signature(create_causal_mask).parameters
+          print("[veomni] Upstream Transformers 5.5.3 mask API verified")
+          CHECK_VEOMNI
+              status=$?
+              if [[ "${status}" != 0 ]]; then
+                exit "${status}"
+              fi
+              touch "${overlay}/.ready" || exit "$?"
+            fi
+            export PYTHONPATH="${overlay}${PYTHONPATH:+:${PYTHONPATH}}"
+          fi
+          VEOMNI_ENV
+          bash -n "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh"
       # Inherit both training cases, profiler assertions and unfused expert export.
       - name: Run all upstream VeOmni test steps
         uses: ./.github/actions/sail-test
+        env:
+          BASH_ENV: /workspace/source/.sail-veomni-shell-env.sh
         with:
           workflow: e2e_ppo_trainer_veomni_vllm.yml
           job: e2e_ppo_trainer_veomni_vllm

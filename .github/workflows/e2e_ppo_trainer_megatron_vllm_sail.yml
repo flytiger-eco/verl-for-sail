@@ -77,9 +77,201 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+      - &sail_asys_stage
+        name: Stage real Asight collection for Ray
+        shell: bash
+        run: |
+          set -eo pipefail
+          cat > "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh" <<'ASYS_ENV'
+          if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -d /workspace/source ]]; then
+            if [[ -n "${ASIGHT_HOME:-}" && -f "${ASIGHT_HOME}/envsetup.sh" ]]; then
+              source "${ASIGHT_HOME}/envsetup.sh"
+            elif [[ -n "${PPU_SDK_HOME:-}" && -f "${PPU_SDK_HOME}/asight/envsetup.sh" ]]; then
+              source "${PPU_SDK_HOME}/asight/envsetup.sh"
+            fi
+            export PATH="/tmp/verl-sail-asys:${PATH}"
+            if [[ ! -x /tmp/verl-sail-asys/nsys ]]; then
+              python3 - <<'ASYS_WRAPPER'
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          asys = shutil.which("asys")
+          if not asys:
+              raise SystemExit("asys executable is missing")
+          subprocess.run([asys, "--version"], check=True, timeout=30)
+          result = subprocess.run([asys, "--help", "profile"], capture_output=True, text=True, timeout=30)
+          help_text = result.stdout + result.stderr
+          print(help_text, flush=True)
+          result.check_returncode()
+          for option in ("hggc-memory-usage", "capture-range", "capture-range-end", "kill", "wait", "output"):
+              if f"--{option}" not in help_text:
+                  raise SystemExit(f"asys profile lacks required option: {option}")
+
+          wrapper = r'''import os
+          import re
+          import sys
+          from pathlib import Path
+
+          ASYS_EXECUTABLE = None
+          TRACE_MAP = {"cuda": "hggc", "nvtx": "hgtx", "cublas": "acblas", "cudnn": "acdnn"}
+          ALIASES = {"t": "trace", "o": "output"}
+          OPTIONS = {
+              "trace", "output", "cuda-memory-usage", "cuda-graph-trace",
+              "capture-range", "capture-range-end", "kill", "stop-on-exit",
+          }
+
+
+          def translate(argv):
+              if not argv or argv[0] != "profile":
+                  raise ValueError("Only the CI's nsys profile invocation is supported")
+              options = {}
+              index = 1
+              while index < len(argv):
+                  token = argv[index]
+                  if token == "--":
+                      index += 1
+                      break
+                  if not token.startswith("-"):
+                      break
+                  name, separator, value = token.lstrip("-").partition("=")
+                  name = ALIASES.get(name, name)
+                  if name not in OPTIONS:
+                      raise ValueError(f"Unsupported nsys option: {token}")
+                  if not separator:
+                      index += 1
+                      if index >= len(argv) or argv[index].startswith("-"):
+                          raise ValueError(f"Missing value for nsys option: {token}")
+                      value = argv[index]
+                  if not value or name in options:
+                      raise ValueError(f"Empty or duplicate nsys option: {name}")
+                  options[name] = value
+                  index += 1
+              application = argv[index:]
+              if not application:
+                  raise ValueError("Missing profiled application")
+              traces = []
+              for trace in options.get("trace", "cuda,nvtx,cublas").split(","):
+                  trace = trace.strip()
+                  if trace == "ucx":
+                      print("[warn] asys CI adaptation: UCX tracing is unavailable; omitting ucx", file=sys.stderr)
+                  elif trace in TRACE_MAP:
+                      if TRACE_MAP[trace] not in traces:
+                          traces.append(TRACE_MAP[trace])
+                  else:
+                      raise ValueError(f"Unsupported nsys trace: {trace}")
+              if not traces:
+                  raise ValueError("No supported trace remains")
+              command = ["profile", "--trace", ",".join(traces)]
+              if "cuda-memory-usage" in options:
+                  value = options["cuda-memory-usage"]
+                  if value not in ("true", "false"):
+                      raise ValueError("cuda-memory-usage must be true or false")
+                  command += ["--hggc-memory-usage", value]
+              if "cuda-graph-trace" in options:
+                  if options["cuda-graph-trace"] != "graph":
+                      raise ValueError("Only the CI's graph tracing mode can be adapted")
+                  print("[warn] asys CI adaptation: graph granularity has no equivalent; using native HGGC tracing", file=sys.stderr)
+              capture = options.get("capture-range", "none")
+              if capture not in ("none", "cudaProfilerApi"):
+                  raise ValueError(f"Unsupported capture range: {capture}")
+              if "capture-range" in options:
+                  command += ["--capture-range", "hggcProfilerApi" if capture == "cudaProfilerApi" else "none"]
+              if "capture-range-end" in options:
+                  value = options["capture-range-end"]
+                  if not re.fullmatch(r"repeat-shutdown:[1-9][0-9]*", value):
+                      raise ValueError(f"Unsupported capture-range-end: {value}")
+                  command += ["--capture-range-end", value]
+              if options.get("kill", "none") != "none":
+                  raise ValueError("The CI collector must not kill the training process")
+              if options.get("stop-on-exit", "true") != "true":
+                  raise ValueError("stop-on-exit=false has no supported CI mapping")
+              command += ["--kill", "none", "--wait", "primary"]
+              output = options.get("output", "worker_process_%p")
+              # Ray's real startup probe keeps its name; no fake report is created.
+              if Path(output).name != "empty":
+                  output += ".worker" if capture == "cudaProfilerApi" else ".controller"
+              command += ["--output", output]
+              return command + application
+
+
+          def self_test():
+              from unittest.mock import patch
+
+              translated = translate([
+                  "profile", "--trace=cuda,nvtx,cublas", "--cuda-memory-usage=true",
+                  "--capture-range=cudaProfilerApi", "--capture-range-end=repeat-shutdown:6",
+                  "--kill=none", "-o", "worker_process_%p", "python", "-m", "trainer",
+              ])
+              assert translated == [
+                  "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "true",
+                  "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
+                  "--kill", "none", "--wait", "primary", "--output", "worker_process_%p.worker",
+                  "python", "-m", "trainer",
+              ]
+              assert translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '""'])[-5:] == [
+                  "--output", "/tmp/empty", "python", "-c", '""',
+              ]
+              for invalid in (
+                  [], ["stats"], ["profile"], ["profile", "--unknown=true", "python"],
+                  ["profile", "-o"], ["profile", "-t", "cuda", "--trace=nvtx", "python"],
+                  ["profile", "--capture-range-end=None", "python"],
+                  ["profile", "--capture-range-end=repeat-shutdown:0", "python"],
+                  ["profile", "--kill=9", "python"], ["profile", "--stop-on-exit=false", "python"],
+                  ["profile", "--cuda-memory-usage=yes", "python"],
+              ):
+                  try:
+                      translate(invalid)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError(f"Invalid invocation accepted: {invalid}")
+              with patch("os.execv") as execute:
+                  main(["--version"])
+                  execute.assert_called_once_with(ASYS_EXECUTABLE, [ASYS_EXECUTABLE, "--version"])
+                  execute.reset_mock()
+                  main(["profile", "--capture-range=cudaProfilerApi", "python"])
+                  assert execute.call_args.args[0] == ASYS_EXECUTABLE
+                  assert execute.call_args.args[1][-1] == "python"
+              print("[asys] CI translation and real collector exec self-test passed")
+
+
+          def main(argv):
+              if argv == ["--self-test"]:
+                  self_test()
+                  return
+              if argv in (["--version"], ["-v"]):
+                  command = [ASYS_EXECUTABLE, "--version"]
+              else:
+                  command = [ASYS_EXECUTABLE] + translate(argv)
+              print(f"[asys] launching real collector: {command!r}", file=sys.stderr, flush=True)
+              os.execv(ASYS_EXECUTABLE, command)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1:])
+          '''
+          wrapper = wrapper.replace("ASYS_EXECUTABLE = None", f"ASYS_EXECUTABLE = {asys!r}")
+          path = Path("/tmp/verl-sail-asys/nsys")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(f"#!{sys.executable}\n" + wrapper)
+          path.chmod(0o755)
+          subprocess.run([str(path), "--self-test"], check=True)
+          ASYS_WRAPPER
+              status=$?
+              if [[ "${status}" != 0 ]]; then
+                exit "${status}"
+              fi
+            fi
+          fi
+          ASYS_ENV
+          bash -n "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh"
       # Full-training and LoRA save/resume share one pod and checkpoint directory.
       - name: Run all upstream DeepSeek test steps
         uses: ./.github/actions/sail-test
+        env:
+          BASH_ENV: /workspace/source/.sail-asys-shell-env.sh
         with:
           workflow: e2e_ppo_trainer_megatron_vllm.yml
           job: e2e_ppo_trainer_megatron-deepseek
@@ -117,8 +309,11 @@ jobs:
           mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
           printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
           git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
+      - *sail_asys_stage
       - name: Run all upstream Qwen3 test steps
         uses: ./.github/actions/sail-test
+        env:
+          BASH_ENV: /workspace/source/.sail-asys-shell-env.sh
         with:
           workflow: e2e_ppo_trainer_megatron_vllm.yml
           job: e2e_ppo_trainer_megatron-qwen3
