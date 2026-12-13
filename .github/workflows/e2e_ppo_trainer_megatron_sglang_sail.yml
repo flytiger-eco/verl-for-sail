@@ -312,6 +312,8 @@ jobs:
             # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
             # Leave room for rollout/reward actors while bounding idle profiled workers.
             export RAY_OVERRIDE_RESOURCES='{"CPU":64}' RAY_num_workers_soft_limit=8
+            # Start workers on demand; never cap the actors required by the tests.
+            export RAY_enable_worker_prestart=0 RAY_prestart_worker_first_driver=0
             # Trace collector startup without changing its parentage or exit status.
             command -v strace >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends strace; }
             export SAIL_ASYS_SYSCALL_EVIDENCE=1
@@ -871,7 +873,53 @@ jobs:
             import subprocess
             import sys
             import time
+            import re
             from pathlib import Path
+
+            def owned_sessions(executable, session):
+                result = subprocess.run([executable, "sessions", "list"], capture_output=True, text=True, timeout=20)
+                result.check_returncode()
+                # Match the exact owned name and its observed sampling child, not a prefix.
+                names = set(re.findall(r"sail-ci-[0-9]+-[0-9]+(?:#[A-Za-z0-9_.-]+)?", result.stdout))
+                return sorted(names.intersection({session, session + "#sample"}))
+
+            def finalize_owned(executable, session):
+                names = owned_sessions(executable, session)
+                for name in names:
+                    # shutdown can discard a live trace: require a successful save first.
+                    for operation in ("stop", "shutdown"):
+                        result = subprocess.run([executable, operation, "--session", name], timeout=20)
+                        print(f"[asys-lifecycle] {name} {operation} exit={result.returncode}", flush=True)
+                        if result.returncode:
+                            return False
+                return not owned_sessions(executable, session)
+
+            if sys.argv[1:] == ["--self-test"]:
+                from unittest.mock import patch
+                from subprocess import CompletedProcess
+                session = "sail-ci-1-2"
+                listed = CompletedProcess([], 0, f"{session}#sample\n{session}0\nsail-ci-3-4#sample\n")
+                empty = CompletedProcess([], 0, "")
+                ok = CompletedProcess([], 0)
+                failed = CompletedProcess([], 7)
+                with patch("subprocess.run", side_effect=[listed, ok, ok, empty]) as run:
+                    assert finalize_owned("asys", session)
+                    assert run.call_args_list[1].args[0] == ["asys", "stop", "--session", session + "#sample"]
+                    assert run.call_args_list[2].args[0] == ["asys", "shutdown", "--session", session + "#sample"]
+                with patch("subprocess.run", side_effect=[listed, failed]) as run:
+                    assert not finalize_owned("asys", session)
+                    assert run.call_count == 2
+                with patch("subprocess.run", side_effect=[listed, ok, failed]):
+                    assert not finalize_owned("asys", session)
+                with patch("subprocess.run", return_value=CompletedProcess([], 7, "")):
+                    try:
+                        finalize_owned("asys", session)
+                    except subprocess.CalledProcessError:
+                        pass
+                    else:
+                        raise AssertionError("Failed session inventory was accepted")
+                print("[asys-lifecycle] ownership and save-before-shutdown self-test passed")
+                raise SystemExit(0)
 
             root = Path("/tmp/verl-sail-asys")
             lock = (root / "lifecycle.lock").open("w")
@@ -935,26 +983,16 @@ jobs:
                             continue
                         attempts[record] = now
                         print(f"[asys-lifecycle] finalizing exited collector: {data['session']}", flush=True)
-                        # Save any residual trace before shutdown; never cancel collected data.
-                        # An exited collector may already be stopped; still release its owned session.
-                        for operation in ("stop", "shutdown"):
-                            try:
-                                result = subprocess.run(
-                                    [sys.argv[1], operation, "--session", data["session"]],
-                                    timeout=20,
-                                )
-                            except (OSError, subprocess.TimeoutExpired) as error:
-                                print(f"[asys-lifecycle] {operation} failed: {error}", flush=True)
-                                continue
-                            print(f"[asys-lifecycle] {operation} exit={result.returncode}", flush=True)
-                            if operation == "shutdown" and result.returncode == 0:
-                                closed.touch()
-                    except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
+                        # The parent may be gone while its #sample tracing session remains.
+                        if finalize_owned(sys.argv[1], data["session"]):
+                            closed.touch()
+                    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
                         print(f"[asys-lifecycle] {error}", flush=True)
                 time.sleep(5)
             '''
             reaper = path.parent / "lifecycle.py"
             reaper.write_text(lifecycle)
+            subprocess.run([sys.executable, str(reaper), "--self-test"], check=True)
             with (path.parent / "lifecycle.log").open("a") as log:
                 subprocess.Popen([sys.executable, str(reaper), asys], stdout=log, stderr=log)
             ASYS_WRAPPER
