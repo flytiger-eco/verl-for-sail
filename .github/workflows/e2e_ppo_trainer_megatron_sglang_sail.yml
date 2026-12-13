@@ -709,6 +709,63 @@ jobs:
                 with log.open("wb") as output, log.open("rb") as reader:
                     process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
                     previous = {}
+                    began = time.monotonic()
+                    next_observation = began
+                    positions = {}
+                    snapshot_done = False
+
+                    def observe():
+                        nonlocal snapshot_done
+                        # Stream bounded evidence before an external pod timeout removes it.
+                        for suffix in (".startup", ".evidence"):
+                            record = log.with_suffix(suffix)
+                            try:
+                                with record.open("rb") as evidence:
+                                    evidence.seek(0, os.SEEK_END)
+                                    end = evidence.tell()
+                                    start = max(positions.get(record, 0), end - 8192)
+                                    evidence.seek(start)
+                                    chunk = evidence.read(8192)
+                                positions[record] = end
+                                if chunk:
+                                    print(f"[asys-live-evidence] {record}", file=sys.stderr, flush=True)
+                                    sys.stderr.buffer.write(chunk)
+                                    sys.stderr.buffer.flush()
+                            except OSError:
+                                pass
+                        if snapshot_done or time.monotonic() - began < 60:
+                            return
+                        snapshot_done = True
+                        try:
+                            # One scheduler snapshot per pod, not one per idle worker.
+                            with (log.parent / "runtime.snapshot").open("x") as marker:
+                                marker.write(session)
+                        except OSError:
+                            return
+                        for diagnostic in (["ray", "status"], ["ps", "-eo", "pid,ppid,stat,wchan:32,comm"]):
+                            try:
+                                result = subprocess.run(diagnostic, capture_output=True, timeout=5)
+                                print(f"[asys-runtime-evidence] {diagnostic!r} exit={result.returncode}", file=sys.stderr, flush=True)
+                                sys.stderr.buffer.write((result.stdout + result.stderr)[-16384:])
+                                sys.stderr.buffer.flush()
+                            except (OSError, subprocess.TimeoutExpired) as error:
+                                print(f"[asys-runtime-evidence] {error}", file=sys.stderr, flush=True)
+                        records = [log.parent / "lifecycle.log"]
+                        records += [Path("/tmp/ray/session_latest/logs") / name for name in (
+                            "raylet.err", "raylet.out", "runtime_env_agent.log",
+                        )]
+                        records += sorted(log.parent.glob("session-*.collector.syscall.*"))[:8]
+                        for record in records:
+                            try:
+                                with record.open("rb") as evidence:
+                                    evidence.seek(0, os.SEEK_END)
+                                    evidence.seek(max(0, evidence.tell() - 8192))
+                                    chunk = evidence.read(8192)
+                                print(f"[asys-runtime-evidence] {record}: bounded tail", file=sys.stderr, flush=True)
+                                sys.stderr.buffer.write(chunk)
+                                sys.stderr.buffer.flush()
+                            except OSError:
+                                pass
 
                     def forward(number, frame):
                         try:
@@ -727,6 +784,9 @@ jobs:
                             status = process.poll()
                             if status is not None:
                                 break
+                            if time.monotonic() >= next_observation:
+                                observe()
+                                next_observation = time.monotonic() + 1
                             time.sleep(0.05)
                         status = process.wait()
                         sys.stderr.buffer.write(reader.read())
@@ -865,16 +925,19 @@ jobs:
                         attempts[record] = now
                         print(f"[asys-lifecycle] finalizing exited collector: {data['session']}", flush=True)
                         # Save any residual trace before shutdown; never cancel collected data.
+                        # An exited collector may already be stopped; still release its owned session.
                         for operation in ("stop", "shutdown"):
-                            result = subprocess.run(
-                                [sys.argv[1], operation, "--session", data["session"]],
-                                timeout=20,
-                            )
+                            try:
+                                result = subprocess.run(
+                                    [sys.argv[1], operation, "--session", data["session"]],
+                                    timeout=20,
+                                )
+                            except (OSError, subprocess.TimeoutExpired) as error:
+                                print(f"[asys-lifecycle] {operation} failed: {error}", flush=True)
+                                continue
                             print(f"[asys-lifecycle] {operation} exit={result.returncode}", flush=True)
-                            if result.returncode:
-                                break
-                        else:
-                            closed.touch()
+                            if operation == "shutdown" and result.returncode == 0:
+                                closed.touch()
                     except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
                         print(f"[asys-lifecycle] {error}", flush=True)
                 time.sleep(5)
