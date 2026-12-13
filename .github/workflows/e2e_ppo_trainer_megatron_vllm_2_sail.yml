@@ -127,6 +127,17 @@ jobs:
           if not asys:
               raise SystemExit("asys executable is missing")
           subprocess.run([asys, "--version"], check=True, timeout=30)
+          # Read SDK diagnostics around the shared PID-file guard without modifying it.
+          import re
+          sdk = Path(asys).resolve().parent.parent
+          for binary in (Path(asys), sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
+              if not binary.is_file():
+                  continue
+              strings = re.findall(rb"[ -~]{4,}", binary.read_bytes())
+              for index, value in enumerate(strings):
+                  if b"asight_asys.pid" in value:
+                      context = [item.decode("ascii") for item in strings[max(0, index - 6):index + 7]]
+                      print(f"[asys-sdk-pid-guard] {binary}: {context}", flush=True)
           result = subprocess.run([asys, "--help", "profile"], capture_output=True, text=True, timeout=30)
           help_text = result.stdout + result.stderr
           print(help_text, flush=True)
@@ -441,9 +452,17 @@ jobs:
                   tracer = shutil.which("strace")
                   if not tracer:
                       raise RuntimeError("strace is required for collector startup evidence")
+                  try:
+                      value = Path("/tmp/asight_asys.pid").read_text()[:256].strip()
+                      identity = {"pid_file": value if re.fullmatch(r"[0-9\s]+", value) else "non-numeric"}
+                      if value.isdecimal() and int(value) > 0:
+                          identity["owner_comm"] = Path(f"/proc/{int(value)}/comm").read_text().strip()
+                      print(f"[asys-pid-evidence] {json.dumps(identity)}", file=sys.stderr, flush=True)
+                  except (OSError, ValueError) as error:
+                      print(f"[asys-pid-evidence] {error}", file=sys.stderr, flush=True)
                   # -D leaves the collector as our direct child; no payloads or env values are traced.
                   command = [tracer, "-D", "-ff", "-tt", "-s", "128", "-o", str(log.with_suffix(".syscall")),
-                             "-e", "trace=openat,connect,bind,listen,clone,clone3,fork,vfork,execve,exit,exit_group,wait4,waitid",
+                             "-e", "trace=openat,connect,bind,listen,fcntl,flock,kill,clone,clone3,fork,vfork,execve,exit,exit_group,wait4,waitid",
                              "--", *command]
               with log.open("wb") as output, log.open("rb") as reader:
                   process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
