@@ -38,7 +38,9 @@ env:
   # workflow does not hardcode internal storage paths.
   HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
   SOURCE_DIR: /workspace/source
-  NODE_SELECTOR: "board-type=OAM-810E"
+  # Use the Zhenwu-M890 pool; the Zhenwu-810E pool has a confirmed Flannel sandbox failure.
+  # Keep the published vLLM image, four-card allocation and complete CPU test scope.
+  NODE_SELECTOR: "board-type=ZW-M890P"
   # This workflow always tests the SAIL vLLM image (CPU cases are
   # backend-agnostic; vllm is the canonical SAIL test image).
   IMAGE_BACKEND: vllm
@@ -49,7 +51,7 @@ defaults:
 
 jobs:
   cpu_unit_tests:
-    name: cpu-unit-tests-sail (810E 4 cards)
+    name: cpu-unit-tests-sail (Zhenwu-M890 4 cards)
     # Security gate (mirrors upstream verl's repository_owner guard): only run
     # on the owning org's infrastructure, and never execute untrusted fork-PR
     # code on the internal PPU cluster. Same-repo PRs, branch pushes, and manual
@@ -338,7 +340,7 @@ jobs:
           RUNNER_TRACKING_ID= nohup python3 -u "${RUNNER_TEMP}/sail-pod-watch.py" \
             > "${RUNNER_TEMP}/sail-pod-watch.log" 2>&1 < /dev/null &
 
-      - name: "810 run CPU SAIL test cases"
+      - name: Run CPU SAIL test cases on Zhenwu-M890
         if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
