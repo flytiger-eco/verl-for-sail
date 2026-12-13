@@ -57,6 +57,12 @@ class TestSailWorkflowContracts(unittest.TestCase):
                             path.replace(f".github/workflows/{name}", f".github/workflows/{sail_name}")
                             for path in event["paths"]
                         ]
+                if name in (
+                    "e2e_ppo_trainer_megatron_vllm.yml",
+                    "e2e_ppo_trainer_megatron_vllm_2.yml",
+                    "e2e_ppo_trainer_veomni_vllm.yml",
+                ):
+                    expected_trigger["workflow_dispatch"] = ""
                 self.assertEqual(adapted["on"], expected_trigger)
                 self.assertEqual(adapted["concurrency"], original["concurrency"])
                 original_jobs = set(original["jobs"]) - {"setup", "cleanup"}
@@ -309,6 +315,9 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 event["branches"].append("v091-ci-test")
                 if "paths" in event:
                     event["paths"] = [path.replace(name, sail_name) for path in event["paths"]]
+            # Keep exact push/PR contracts while requiring the manual CI entry point.
+            if name == "e2e_ppo_trainer_megatron_sglang.yml":
+                expected["workflow_dispatch"] = ""
             self.assertEqual(workflow(sail_name)["on"], expected)
 
     def test_published_files_have_no_cjk_or_trailing_whitespace(self):
