@@ -85,6 +85,9 @@ jobs:
           cat > "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh" <<'ASYS_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -d /workspace/source ]]; then
             export RAY_DEDUP_LOGS=0
+            # Trace collector startup without changing its parentage or exit status.
+            command -v strace >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends strace; }
+            export SAIL_ASYS_SYSCALL_EVIDENCE=1
             sail_failure_diagnostics() {
               status=$?
               trap - EXIT
@@ -426,6 +429,7 @@ jobs:
 
 
           def run_collector(command, session):
+              import shutil
               import signal
               import subprocess
               import time
@@ -434,6 +438,14 @@ jobs:
               log = Path(f"/tmp/verl-sail-asys/session-{pid}-{token}.collector.log")
               # Ray registers workers by worker ID, not the launcher PID. Keep the
               # collector in its original process group and observe its actual exit.
+              if os.environ.get("SAIL_ASYS_SYSCALL_EVIDENCE") == "1" and Path(command[0]).name == "asys":
+                  tracer = shutil.which("strace")
+                  if not tracer:
+                      raise RuntimeError("strace is required for collector startup evidence")
+                  # -D leaves the collector as our direct child; no payloads or env values are traced.
+                  command = [tracer, "-D", "-ff", "-tt", "-s", "128", "-o", str(log.with_suffix(".syscall")),
+                             "-e", "trace=openat,connect,bind,listen,clone,clone3,fork,vfork,execve,exit,exit_group,wait4,waitid",
+                             "--", *command]
               with log.open("wb") as output, log.open("rb") as reader:
                   process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
                   previous = {}
@@ -466,6 +478,13 @@ jobs:
                           "returncode": status, "signal": -status if status < 0 else None}
               log.with_suffix(".exit.json").write_text(json.dumps(evidence))
               print(f"[asys-collector-exit] {json.dumps(evidence)}", file=sys.stderr, flush=True)
+              if status:
+                  for trace in sorted(log.parent.glob(log.with_suffix(".syscall").name + ".*"))[:16]:
+                      try:
+                          lines = trace.read_text(errors="replace").splitlines()
+                          print(f"[asys-syscall-evidence] {trace}\n" + "\n".join(lines[:60] + lines[-100:]), file=sys.stderr, flush=True)
+                      except OSError as error:
+                          print(f"[asys-syscall-evidence] {error}", file=sys.stderr, flush=True)
               # Preserve both nonzero exit codes and the original terminating signal.
               if status < 0:
                   number = -status

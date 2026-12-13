@@ -370,8 +370,57 @@ jobs:
             python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k" --local_dir "${HOME}/data/gsm8k"
             echo "=== vLLM rollout async agent loop ==="
             # TP=2/4 creates single-node replicas consuming eight cards in total.
-            # Preserve the whole upstream collection, including standalone rollout.
-            ROLLOUT_NAME=vllm python -m pytest -svvv tests/experimental/agent_loop
+            # Keep every collected item, including standalone rollout, exactly once.
+            # Isolate the function-tool case from earlier Ray engines and TCP stores.
+            ROLLOUT_NAME=vllm RAY_DEDUP_LOGS=0 python - <<'AGENT_LOOP_ISOLATION'
+            import os
+            import signal
+            import subprocess
+            import sys
+
+            import pytest
+
+            class Collection:
+                def pytest_collection_finish(self, session):
+                    self.nodes = [item.nodeid for item in session.items]
+
+            collection = Collection()
+            status = int(pytest.main(["--collect-only", "-q", "tests/experimental/agent_loop"], plugins=[collection]))
+            if status:
+                raise SystemExit(status)
+            nodes = collection.nodes
+            target = "tests/experimental/agent_loop/test_basic_agent_loop.py::test_function_tool_agent"
+            assert nodes.count(target) == 1, "Expected exactly one function-tool case"
+            index = nodes.index(target)
+            groups = [group for group in (nodes[:index], nodes[index:index + 1], nodes[index + 1:]) if group]
+            assert [node for group in groups for node in group] == nodes
+            assert len(nodes) == len(set(nodes)), "Duplicate collected node IDs"
+            first_failure = 0
+            executed = []
+            for group in groups:
+                # This cleanup is scoped to the current workload Pod, not other jobs.
+                subprocess.run(["ray", "stop", "--force"], check=True)
+                print(f"[agent-loop-isolation] running {len(group)} items: {group!r}", flush=True)
+                result = subprocess.run([sys.executable, "-m", "pytest", "-svvv", *group])
+                executed.extend(group)
+                if result.returncode:
+                    if not first_failure:
+                        first_failure = result.returncode
+                    for command in (["ss", "-tanp"], ["ps", "-eo", "pid,ppid,stat,etime,comm"]):
+                        try:
+                            subprocess.run(command, timeout=15)
+                        except (OSError, subprocess.TimeoutExpired) as error:
+                            print(f"[agent-loop-diagnostics] {error}", flush=True)
+                print(f"[agent-loop-isolation] exit={result.returncode}", flush=True)
+            assert executed == nodes, "The original collection was not fully executed"
+            print(f"[agent-loop-isolation] executed={len(executed)} exit={first_failure}", flush=True)
+            if first_failure < 0:
+                number = -first_failure
+                if number not in (signal.SIGKILL, signal.SIGSTOP):
+                    signal.signal(number, signal.SIG_DFL)
+                os.kill(os.getpid(), number)
+            raise SystemExit(first_failure)
+            AGENT_LOOP_ISOLATION
             echo "=== vLLM agent loop with continuous token ==="
             ray stop --force
             ENABLE_CONTINUOUS_TOKEN=1 ROLLOUT_NAME=vllm python -m pytest -svvv \
