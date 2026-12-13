@@ -101,6 +101,8 @@ jobs:
           cat > "${GITHUB_WORKSPACE}/.sail-reward-shell-env.sh" <<'REWARD_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
             export RAY_DEDUP_LOGS=0
+            # The image lacks ss; install it before starting TCPStore ownership sampling.
+            command -v ss >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends iproute2; }
             mkdir -p /tmp/verl-sail-reward
             python3 -u /workspace/source/.sail-reward-sockets.py \
               >> /tmp/verl-sail-reward/sockets.log 2>&1 < /dev/null &

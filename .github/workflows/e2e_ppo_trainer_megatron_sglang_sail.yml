@@ -309,9 +309,9 @@ jobs:
             fi
             export PATH="/tmp/verl-sail-asys:${PATH}"
             export RAY_DEDUP_LOGS=0
-            # Bound Ray's CPU-driven worker pools, not test actors or PPU resources.
-            # Each profiled worker consumes Asight sessions, including idle workers.
-            export RAY_OVERRIDE_RESOURCES='{"CPU":32}' RAY_num_workers_soft_limit=8
+            # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
+            # Leave room for rollout/reward actors while bounding idle profiled workers.
+            export RAY_OVERRIDE_RESOURCES='{"CPU":64}' RAY_num_workers_soft_limit=8
             # Trace collector startup without changing its parentage or exit status.
             command -v strace >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends strace; }
             export SAIL_ASYS_SYSCALL_EVIDENCE=1
@@ -666,8 +666,14 @@ jobs:
                         ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'])", 0),
                         ("import os, signal, time; time.sleep(0.1); os.kill(os.getppid(), signal.SIGTERM); time.sleep(2)", -signal.SIGTERM),
                     )
+                    cases += (("import time; time.sleep(1.1)", 0),)
                     for index, (application, expected) in enumerate(cases):
                         session = f"sail-ci-1-{index}"
+                        if index == 5:
+                            (Path(directory) / f"session-1-{index}.startup").write_bytes(
+                                b"omitted-prefix" + b"x" * 8192 + b"startup-evidence"
+                            )
+                            (Path(directory) / f"session-1-{index}.evidence").write_bytes(b"lifecycle-evidence")
                         script = prefix + f"\nrun_collector([sys.executable, '-c', {application!r}], {session!r})\n"
                         result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=5)
                         assert result.returncode == expected, (index, result.returncode, result.stderr)
@@ -675,6 +681,11 @@ jobs:
                         assert evidence["returncode"] == expected, evidence
                         assert evidence["signal"] == (-expected if expected < 0 else None), evidence
                         assert b"[asys-collector-exit]" in result.stderr
+                        if index == 5:
+                            assert b"[asys-live-evidence]" in result.stderr
+                            assert b"startup-evidence" in result.stderr
+                            assert b"lifecycle-evidence" in result.stderr
+                            assert b"omitted-prefix" not in result.stderr
                         if index < 2:
                             assert b"collector-test" in result.stderr
                             assert b"collector-test" in (Path(directory) / f"session-1-{index}.collector.log").read_bytes()
@@ -718,7 +729,7 @@ jobs:
                         nonlocal snapshot_done
                         # Stream bounded evidence before an external pod timeout removes it.
                         for suffix in (".startup", ".evidence"):
-                            record = log.with_suffix(suffix)
+                            record = log.parent / f"session-{pid}-{token}{suffix}"
                             try:
                                 with record.open("rb") as evidence:
                                     evidence.seek(0, os.SEEK_END)
