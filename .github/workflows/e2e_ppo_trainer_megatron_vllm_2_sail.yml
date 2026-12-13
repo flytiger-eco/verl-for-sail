@@ -280,7 +280,7 @@ jobs:
                   execute.assert_not_called()
                   assert collector.call_args.args[0][0] == ASYS_EXECUTABLE
                   assert collector.call_args.args[0][-1] == "python"
-                  assert collector.call_args.args[0][2:6] == ["--session-new", "sail-self-test", "--multi-node-mode", "ray"]
+                  assert collector.call_args.args[0][2:6] == ["--session-new", "sail-self-test", "--multi-node-mode", "none"]
                   assert collector.call_args.args[1] == "sail-self-test"
                   redirect.assert_called_once_with(2, 1)
                   redirect.reset_mock()
@@ -526,8 +526,9 @@ jobs:
                   if Path(output).name != "empty":
                       # Reserve a distinct report name before Asight resolves the target PID.
                       command[command.index("--output") + 1] = f"{output}.{collector_options[1]}"
-                      # Asight requires Ray mode to trace Ray-launched applications.
-                      collector_options += ["--multi-node-mode", "ray"]
+                      # Ray already launches one profiler per worker. Node-wide Ray mode
+                      # acquires a shared daemon PID lock and rejects concurrent collectors.
+                      collector_options += ["--multi-node-mode", "none"]
                       start_observer(collector_options[1])
                   command[2:2] = collector_options
                   # Include collector startup errors even before a Ray worker registers.
