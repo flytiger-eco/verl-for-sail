@@ -309,6 +309,9 @@ jobs:
             fi
             export PATH="/tmp/verl-sail-asys:${PATH}"
             export RAY_DEDUP_LOGS=0
+            # Bound Ray's CPU-driven worker pools, not test actors or PPU resources.
+            # Each profiled worker consumes Asight sessions, including idle workers.
+            export RAY_OVERRIDE_RESOURCES='{"CPU":32}' RAY_num_workers_soft_limit=8
             # Trace collector startup without changing its parentage or exit status.
             command -v strace >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends strace; }
             export SAIL_ASYS_SYSCALL_EVIDENCE=1
