@@ -514,6 +514,12 @@ jobs:
                     else:
                         raise AssertionError("Invalid invocation did not fail")
                     execute.assert_not_called()
+                with contextlib.redirect_stderr(io.StringIO()), patch("os.dup2"), patch(f"{__name__}.register_session", side_effect=["sail-test-1", "sail-test-2"]), patch(f"{__name__}.start_observer"), patch(f"{__name__}.run_collector") as collector:
+                    for _ in range(2):
+                        main(["profile", "-o", "worker_process_%p", "python"])
+                    reports = [call.args[0][call.args[0].index("--output") + 1] for call in collector.call_args_list]
+                    assert reports == ["worker_process_%p.controller.sail-test-1", "worker_process_%p.controller.sail-test-2"], reports
+                    assert all("--force-overwrite" not in call.args[0] for call in collector.call_args_list)
                 collector_self_test()
                 print("[asys] CI parameter translation and collector exit self-test passed")
 
@@ -722,6 +728,8 @@ jobs:
                     collector_options = ["--session-new", register_session()]
                     output = command[command.index("--output") + 1]
                     if Path(output).name != "empty":
+                        # Reserve a distinct report name before Asight resolves the target PID.
+                        command[command.index("--output") + 1] = f"{output}.{collector_options[1]}"
                         # Asight requires Ray mode to trace Ray-launched applications.
                         collector_options += ["--multi-node-mode", "ray"]
                         start_observer(collector_options[1])
