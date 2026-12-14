@@ -1197,7 +1197,7 @@ jobs:
               python3 scripts/ci/run_sail_workflow.py --workflow e2e_ppo_trainer_megatron_vllm_2.yml --job e2e_ppo_trainer_fsdp-qwen3_5-2b
             '
       - name: Locate persistent evidence after Pod cleanup
-        if: always()
+        if: always() && steps.qwen-test.outputs.job_name != ''
         id: evidence
         shell: bash
         run: |
