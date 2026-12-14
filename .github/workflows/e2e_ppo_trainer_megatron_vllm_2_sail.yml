@@ -1119,10 +1119,10 @@ jobs:
               fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
           except BlockingIOError:
               raise SystemExit(0)
-          # Stream before external pod deletion; do not signal or alter any worker.
+          # Read stacks without stopping workers; retain evidence before pod deletion.
           for delay in (480, 480, 480):
               time.sleep(delay)
-              print('[collective-live] process and Python/native stack snapshot', flush=True)
+              print('[collective-live] process and nonblocking Python stack snapshot', flush=True)
               result = subprocess.run(['ps', '-eo', 'pid,ppid,stat,wchan:32,comm'], capture_output=True, timeout=10)
               print(result.stdout.decode(errors='replace')[-16384:], flush=True)
               for proc in sorted(Path('/proc').glob('[0-9]*'), key=lambda item: int(item.name)):
@@ -1132,7 +1132,7 @@ jobs:
                           continue
                       # Never print arbitrary command-line arguments or environment values.
                       print(f'[collective-live] pid={proc.name} comm={(proc / "comm").read_text().strip()}', flush=True)
-                      result = subprocess.run(['py-spy', 'dump', '--pid', proc.name, '--native'], capture_output=True, timeout=5)
+                      result = subprocess.run(['py-spy', 'dump', '--pid', proc.name, '--nonblocking'], capture_output=True, timeout=5)
                       print(f'[collective-live] stack exit={result.returncode}', flush=True)
                       print((result.stdout + result.stderr).decode(errors='replace')[-16384:], flush=True)
                   except (OSError, subprocess.TimeoutExpired) as error:
