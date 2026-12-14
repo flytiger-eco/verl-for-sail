@@ -1,6 +1,7 @@
 # Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
 
 name: e2e_ppo_trainer_megatron_vllm_sail
+run-name: "Megatron-vLLM · ${{ github.ref == 'refs/heads/v091-ci-test' && 'no-profiling diagnostic' || 'full profiling coverage' }}"
 
 on:
   workflow_dispatch:
@@ -84,6 +85,13 @@ jobs:
           set -eo pipefail
           cat > "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh" <<'ASYS_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -d /workspace/source ]]; then
+            # Temporarily isolate training from collection on the verification branch only.
+            export SAIL_WITHOUT_PROFILING="${{ github.ref == 'refs/heads/v091-ci-test' && '1' || '0' }}"
+            if [[ "$SAIL_WITHOUT_PROFILING" == 1 ]]; then
+              # False alone still lets main_ppo inject Ray's nsight runtime environment.
+              export PROFILE_ENABLE=False PROFILE_STEPS='[]'
+              echo "[sail-diagnostic] profiling disabled: PROFILE_ENABLE=False PROFILE_STEPS=[]; not full profiling coverage"
+            fi
             export RAY_DEDUP_LOGS=0
             # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
             # Leave room for rollout/reward actors while bounding idle profiled workers.
@@ -136,7 +144,7 @@ jobs:
           # Read SDK diagnostics around the shared PID-file guard without modifying it.
           import re
           sdk = Path(asys).resolve().parent.parent
-          for binary in (Path(asys), sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
+          for binary in (Path(asys), sdk / "bin/traced", sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
               if not binary.is_file():
                   continue
               strings = re.findall(rb"[ -~]{4,}", binary.read_bytes())
@@ -144,6 +152,9 @@ jobs:
                   if b"asight_asys.pid" in value:
                       context = [item.decode("ascii") for item in strings[max(0, index - 6):index + 7]]
                       print(f"[asys-sdk-pid-guard] {binary}: {context}", flush=True)
+                  if any(marker in value.lower() for marker in (b"sessions resources", b"concurrent tracing", b"max_concurrent", b"sessions_per_uid")):
+                      context = [item.decode("ascii") for item in strings[max(0, index - 3):index + 4]]
+                      print(f"[asys-sdk-session-guard] {binary}: {context}", flush=True)
           result = subprocess.run([asys, "--help", "profile"], capture_output=True, text=True, timeout=30)
           help_text = result.stdout + result.stderr
           print(help_text, flush=True)
@@ -488,12 +499,20 @@ jobs:
                   next_observation = began
                   positions = {}
                   snapshot_done = False
+                  import fcntl
+                  stream_lock = (log.parent / "live-stream.lock").open("a")
 
                   def observe():
                       nonlocal snapshot_done
                       # Stream bounded evidence before an external pod timeout removes it.
-                      for suffix in (".startup", ".evidence"):
-                          record = log.parent / f"session-{pid}-{token}{suffix}"
+                      records = [log.parent / f"session-{pid}-{token}{suffix}" for suffix in (".startup", ".evidence")]
+                      try:
+                          # Elect one live collector to stream shared lifecycle evidence.
+                          fcntl.flock(stream_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                          records.append(log.parent / "lifecycle.log")
+                      except BlockingIOError:
+                          pass
+                      for record in records:
                           try:
                               with record.open("rb") as evidence:
                                   evidence.seek(0, os.SEEK_END)
@@ -640,7 +659,9 @@ jobs:
               result.check_returncode()
               # Match the exact owned name and its observed sampling child, not a prefix.
               names = set(re.findall(r"sail-ci-[0-9]+-[0-9]+(?:#[A-Za-z0-9_.-]+)?", result.stdout))
-              return sorted(names.intersection({session, session + "#sample"}))
+              owned = sorted(names.intersection({session, session + "#sample"}))
+              print(f"[asys-lifecycle] inventory for {session}: count={len(names)} owned={owned!r} names={sorted(names)[:128]!r}", flush=True)
+              return owned
 
           def finalize_owned(executable, session):
               names = owned_sessions(executable, session)

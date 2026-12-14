@@ -1,6 +1,7 @@
 # Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
 
 name: e2e_ppo_trainer_megatron_sglang_sail
+run-name: "Megatron-SGLang · ${{ github.ref == 'refs/heads/v091-ci-test' && 'no-profiling diagnostic' || 'full profiling coverage' }}"
 
 on:
   workflow_dispatch:
@@ -285,7 +286,7 @@ jobs:
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
-          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_WITHOUT_PROFILING=${{ github.ref == 'refs/heads/v091-ci-test' && '1' || '0' }}
           setup_command: &sail_asys_setup |
             set -eo pipefail
             cd /workspace/source
@@ -298,6 +299,11 @@ jobs:
             mkdir -p /tmp/verl-sail-asys
             cat > /tmp/verl-sail-asys/env.sh <<'ASYS_ENV'
             # Source this again in the test shell; setup exports need not survive.
+            if [[ "${SAIL_WITHOUT_PROFILING:-0}" == 1 ]]; then
+              # Empty steps also disable Ray's nsight runtime environment injection.
+              export PROFILE_ENABLE=False PROFILE_STEPS='[]'
+              echo "[sail-diagnostic] profiling disabled: PROFILE_ENABLE=False PROFILE_STEPS=[]; not full profiling coverage"
+            fi
             if [ -n "${ASIGHT_HOME:-}" ] && [ -f "${ASIGHT_HOME}/envsetup.sh" ]; then
               source "${ASIGHT_HOME}/envsetup.sh"
             elif [ -n "${PPU_SDK_HOME:-}" ] && [ -f "${PPU_SDK_HOME}/asight/envsetup.sh" ]; then
@@ -355,7 +361,7 @@ jobs:
             # Read SDK diagnostics around the shared PID-file guard without modifying it.
             import re
             sdk = Path(asys).resolve().parent.parent
-            for binary in (Path(asys), sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
+            for binary in (Path(asys), sdk / "bin/traced", sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
                 if not binary.is_file():
                     continue
                 strings = re.findall(rb"[ -~]{4,}", binary.read_bytes())
@@ -363,6 +369,9 @@ jobs:
                     if b"asight_asys.pid" in value:
                         context = [item.decode("ascii") for item in strings[max(0, index - 6):index + 7]]
                         print(f"[asys-sdk-pid-guard] {binary}: {context}", flush=True)
+                    if any(marker in value.lower() for marker in (b"sessions resources", b"concurrent tracing", b"max_concurrent", b"sessions_per_uid")):
+                        context = [item.decode("ascii") for item in strings[max(0, index - 3):index + 4]]
+                        print(f"[asys-sdk-session-guard] {binary}: {context}", flush=True)
             help_result = subprocess.run(
                 [asys, "--help", "profile"], capture_output=True, text=True, timeout=30
             )
@@ -726,12 +735,20 @@ jobs:
                     next_observation = began
                     positions = {}
                     snapshot_done = False
+                    import fcntl
+                    stream_lock = (log.parent / "live-stream.lock").open("a")
 
                     def observe():
                         nonlocal snapshot_done
                         # Stream bounded evidence before an external pod timeout removes it.
-                        for suffix in (".startup", ".evidence"):
-                            record = log.parent / f"session-{pid}-{token}{suffix}"
+                        records = [log.parent / f"session-{pid}-{token}{suffix}" for suffix in (".startup", ".evidence")]
+                        try:
+                            # Elect one live collector to stream shared lifecycle evidence.
+                            fcntl.flock(stream_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            records.append(log.parent / "lifecycle.log")
+                        except BlockingIOError:
+                            pass
+                        for record in records:
                             try:
                                 with record.open("rb") as evidence:
                                     evidence.seek(0, os.SEEK_END)
@@ -881,7 +898,9 @@ jobs:
                 result.check_returncode()
                 # Match the exact owned name and its observed sampling child, not a prefix.
                 names = set(re.findall(r"sail-ci-[0-9]+-[0-9]+(?:#[A-Za-z0-9_.-]+)?", result.stdout))
-                return sorted(names.intersection({session, session + "#sample"}))
+                owned = sorted(names.intersection({session, session + "#sample"}))
+                print(f"[asys-lifecycle] inventory for {session}: count={len(names)} owned={owned!r} names={sorted(names)[:128]!r}", flush=True)
+                return owned
 
             def finalize_owned(executable, session):
                 names = owned_sessions(executable, session)
@@ -1080,8 +1099,12 @@ jobs:
             export VLLM_USE_V1=1
             ray start --head
             ENGINE=sglang MODE=async RESUME_MODE=auto MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct TOTAL_TRAIN_STEPS=2 bash tests/special_e2e/run_ppo_trainer_megatron.sh
-            echo "=== DeepSeek: GRPO profiling ==="
+            echo "=== DeepSeek: GRPO training (collection depends on diagnostic mode) ==="
             ray stop --force
+            if [[ "${SAIL_WITHOUT_PROFILING:-0}" == 1 ]]; then
+              PROFILE_ENABLE=False ENGINE=sglang ADV_ESTIMATOR=grpo USE_DYNAMIC_BSZ=False MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh
+              echo "[sail-diagnostic] GRPO training completed without collection; profiling report assertions were not exercised"
+            else
             touch /tmp/verl-sail-asys/profile-start
             PROFILE_ENABLE=True ENGINE=sglang ADV_ESTIMATOR=grpo USE_DYNAMIC_BSZ=False MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh
             # Keep the upstream non-empty-directory assertion, but require real worker kernel data.
@@ -1208,6 +1231,7 @@ jobs:
                 self_test()
                 main()
             CHECK_ASYS_REPORTS
+            fi
             PPU_SGLANG_DEEPSEEK_E2E
 
   e2e_ppo_trainer_megatron-qwen3:
@@ -1251,7 +1275,7 @@ jobs:
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
-          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }}
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_WITHOUT_PROFILING=${{ github.ref == 'refs/heads/v091-ci-test' && '1' || '0' }}
           setup_command: *sail_asys_setup
           command: |
             bash <<'PPU_SGLANG_QWEN3_E2E'
