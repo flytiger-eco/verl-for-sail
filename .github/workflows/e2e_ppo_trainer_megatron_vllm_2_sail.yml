@@ -973,7 +973,10 @@ jobs:
               metadata.update(pod=socket.gethostname(), started_at=time.time())
               save_json(root / 'manifest.json', metadata)
               prefix = Path('/tmp') / f'sail-fsdp-dump-{os.getpid()}-'
+              # Wait for the SP all-gather before FSDP can launch a competing
+              # all-gather on another stream (ranks 6/7 in run 49308397259).
               env = dict(os.environ, PYTHONUNBUFFERED='1', RAY_DEDUP_LOGS='0',
+                         TORCH_NCCL_BLOCKING_WAIT='1',
                          TORCH_NCCL_TRACE_BUFFER_SIZE='2000', TORCH_NCCL_DUMP_ON_TIMEOUT='1',
                          TORCH_NCCL_DESYNC_DEBUG='1', TORCH_NCCL_DEBUG_INFO_TEMP_FILE=str(root / 'collectives' / 'trace_'),
                          TORCH_NCCL_DEBUG_INFO_PIPE_FILE=str(prefix))
