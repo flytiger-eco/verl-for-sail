@@ -785,17 +785,37 @@ jobs:
           bash -n "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh"
       # Keep PIPESTATUS and the non-fused fallback assertion in the upstream step.
       - name: Run all upstream MoE expert-parallel test steps
-        uses: ./.github/actions/sail-test
+        uses: flytiger-eco/shared-workflows/cluster-task@main
         env:
           BASH_ENV: /workspace/source/.sail-asys-shell-env.sh
         with:
-          workflow: e2e_ppo_trainer_megatron_vllm_2.yml
-          job: e2e_ppo_trainer_megatron-moe-expert-parallel
-          backend: vllm
+          nnodes: '0'
+          nproc_per_node: '8'
+          launch_mode: each-node
+          node_selector: board-type=ZW-M890P
+          namespace: ppu-sched
+          source_dir: /workspace/source
           image: ${{ needs.resolve-image.outputs.image }}
-          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
-          timeout-minutes: '60'
+          host_volumes: ${{ secrets.PPU_HOST_VOLUMES }}
+          timeout_minutes: '60'
+          cleanup_policy: always
+          dmesg_policy: on_failure
+          container_options: |
+            shm_size: "64Gi"
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_IMAGE_BACKEND=vllm
+          setup_command: |
+            set -eo pipefail
+            cd /workspace/source
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            export VERL_USE_UV=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+            python3 -m pip install -r requirements-test.txt 'PyYAML==6.0.3'
+            python3 -m pip install --no-deps --no-build-isolation -e .
+            python3 scripts/ci/run_sail_workflow.py --workflow e2e_ppo_trainer_megatron_vllm_2.yml --job '${{ github.job }}' --prepare-only
+          command: |
+            set -eo pipefail
+            cd /workspace/source
+            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+            python3 scripts/ci/run_sail_workflow.py --workflow e2e_ppo_trainer_megatron_vllm_2.yml --job '${{ github.job }}'
   e2e_ppo_trainer_fsdp_vllm:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' && (github.event_name != 'workflow_dispatch' || inputs.test-job == 'all') }}
