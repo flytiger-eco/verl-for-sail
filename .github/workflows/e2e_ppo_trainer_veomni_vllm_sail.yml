@@ -78,6 +78,7 @@ jobs:
           set -eo pipefail
           cat > "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh" <<'VEOMNI_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -f /workspace/source/requirements-test.txt ]]; then
+            export CUDA_DEVICE_MAX_CONNECTIONS=1
             overlay=/tmp/verl-sail-veomni-transformers
             if [[ ! -f "${overlay}/.ready" ]]; then
               mkdir -p "${overlay}" || exit "$?"
