@@ -94,6 +94,8 @@ jobs:
         run: |
           cat > "${GITHUB_WORKSPACE}/.sail-collective-shell-env.sh" <<'COLLECTIVE_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
+            # Avoid stalls in the Inductor compile pool during SwiGLU backward.
+            export TORCHINDUCTOR_COMPILE_THREADS=1
             export RAY_DEDUP_LOGS=0
             export TORCH_NCCL_TRACE_BUFFER_SIZE=2000 TORCH_NCCL_DUMP_ON_TIMEOUT=1 TORCH_NCCL_DESYNC_DEBUG=1
             if [[ ! -f /tmp/sail-collective-observer.py ]]; then
