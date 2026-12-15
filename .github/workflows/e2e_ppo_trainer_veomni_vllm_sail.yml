@@ -105,7 +105,8 @@ jobs:
           bash -n "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh"
       # Inherit both training cases, profiler assertions and unfused expert export.
       - name: Run all upstream VeOmni test steps
-        uses: ./.github/actions/sail-test
+        # Fetch the action before checkout on runners without a shared workspace.
+        uses: flytiger-eco/verl-for-sail/.github/actions/sail-test@7e7efb700df1e6e596b9d72e56108f1d022c5eb2
         env:
           BASH_ENV: /workspace/source/.sail-veomni-shell-env.sh
         with:
