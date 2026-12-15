@@ -12,6 +12,7 @@ on:
         options:
           - all
           - fsdp-qwen3_5-2b
+          - moe-expert-parallel
   push:
     branches: [main, v0.*, v091-ci-test]
     paths:
@@ -91,6 +92,7 @@ jobs:
           set -eo pipefail
           cat > "${GITHUB_WORKSPACE}/.sail-asys-shell-env.sh" <<'ASYS_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -d /workspace/source ]]; then
+            export PROFILE_ENABLE=True PROFILE_STEPS='[1]'
             export RAY_DEDUP_LOGS=0
             # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
             # Leave room for rollout/reward actors while bounding idle profiled workers.
@@ -302,11 +304,16 @@ jobs:
                   redirect.assert_called_once_with(2, 1)
                   assert execute.call_args.args[1][-3:] == ["python", "-c", '""']
                   assert "--multi-node-mode" not in execute.call_args.args[1]
+              application = ["python", "/ray/default_worker.py", "--name=example with spaces"]
+              with patch("os.execvp") as direct, patch(f"{__name__}.register_session") as register:
+                  main(["profile", "--trace=cuda,nvtx", "-o", "worker_process_%p", *application])
+                  direct.assert_called_once_with("python", application)
+                  register.assert_not_called()
               with patch("os.dup2"), patch(f"{__name__}.register_session", side_effect=["sail-test-1", "sail-test-2"]), patch(f"{__name__}.start_observer"), patch(f"{__name__}.run_collector") as collector:
                   for _ in range(2):
-                      main(["profile", "-o", "worker_process_%p", "python"])
+                      main(["profile", "--capture-range=cudaProfilerApi", "-o", "worker_process_%p", *application])
                   reports = [call.args[0][call.args[0].index("--output") + 1] for call in collector.call_args_list]
-                  assert reports == ["worker_process_%p.controller.sail-test-1", "worker_process_%p.controller.sail-test-2"], reports
+                  assert reports == ["worker_process_%p.worker.sail-test-1", "worker_process_%p.worker.sail-test-2"], reports
                   assert all("--force-overwrite" not in call.args[0] for call in collector.call_args_list)
               collector_self_test()
               print("[asys] CI translation and collector exit self-test passed")
@@ -605,11 +612,17 @@ jobs:
               else:
                   command = [ASYS_EXECUTABLE] + translate(argv)
               if "--output" in command:
+                  output_index = command.index("--output") + 1
+                  output = command[output_index]
+                  # Ray children inherit the controller options. Start them directly,
+                  # keeping the worker collector and Ray's "empty" probe intact.
+                  if output.endswith(".controller"):
+                      application = command[output_index + 1:]
+                      return os.execvp(application[0], application)
                   collector_options = ["--session-new", register_session()]
-                  output = command[command.index("--output") + 1]
                   if Path(output).name != "empty":
                       # Reserve a distinct report name before Asight resolves the target PID.
-                      command[command.index("--output") + 1] = f"{output}.{collector_options[1]}"
+                      command[output_index] = f"{output}.{collector_options[1]}"
                       # Ray already launches one profiler per worker. Node-wide Ray mode
                       # acquires a shared daemon PID lock and rejects concurrent collectors.
                       collector_options += ["--multi-node-mode", "none"]
@@ -785,7 +798,7 @@ jobs:
           timeout-minutes: '60'
   e2e_ppo_trainer_fsdp_vllm:
     needs: resolve-image
-    if: ${{ needs.resolve-image.outputs.exists == 'true' && (github.event_name != 'workflow_dispatch' || inputs.test-job != 'fsdp-qwen3_5-2b') }}
+    if: ${{ needs.resolve-image.outputs.exists == 'true' && (github.event_name != 'workflow_dispatch' || inputs.test-job == 'all') }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
     runs-on: k8s-runner-group-cpu-flytiger
@@ -824,7 +837,7 @@ jobs:
           timeout-minutes: '60'
   e2e_ppo_trainer_fsdp-qwen3_5-2b:
     needs: resolve-image
-    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    if: ${{ needs.resolve-image.outputs.exists == 'true' && (github.event_name != 'workflow_dispatch' || inputs.test-job != 'moe-expert-parallel') }}
     env:
       XDG_CONFIG_HOME: /workspace/source/.sail-git-config
     runs-on: k8s-runner-group-cpu-flytiger
