@@ -538,7 +538,9 @@ jobs:
                     else:
                         raise AssertionError("Invalid invocation did not fail")
                     execute.assert_not_called()
-                application = ["python", "/ray/default_worker.py", "--name=example with spaces"]
+                # This setup script is passed to bash -c. Avoid Ray process names
+                # in test data because ray stop matches the entire command line.
+                application = ["python", "/example/train.py", "--name=example with spaces"]
                 with patch("os.execvp") as direct, patch(f"{__name__}.register_session") as register:
                     main(["profile", "--trace=cuda,nvtx", "-o", "worker_process_%p", *application])
                     direct.assert_called_once_with("python", application)
