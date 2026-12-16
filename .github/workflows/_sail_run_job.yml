@@ -1120,6 +1120,7 @@ jobs:
               # Keep upstream FSDP and SP sizes while limiting concurrent PCCL channels.
               env = dict(os.environ, PYTHONUNBUFFERED='1', RAY_DEDUP_LOGS='0',
                          PCCL_MAX_NCHANNELS='4',
+                         CUDA_DEVICE_MAX_CONNECTIONS='1',
                          TORCH_NCCL_TRACE_BUFFER_SIZE='2000', TORCH_NCCL_DUMP_ON_TIMEOUT='1',
                          TORCH_NCCL_DESYNC_DEBUG='1', TORCH_NCCL_DEBUG_INFO_TEMP_FILE=str(root / 'collectives' / 'trace_'),
                          TORCH_NCCL_DEBUG_INFO_PIPE_FILE=str(prefix))
