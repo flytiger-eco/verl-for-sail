@@ -46,74 +46,14 @@ jobs:
   e2e_ppo_trainer_veomni_vllm:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
-    env:
-      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
-    runs-on: k8s-runner-group-cpu-flytiger
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 1
-      - if: steps.checkout.outcome == 'failure'
-        run: sleep 15
-        shell: bash
-      - if: steps.checkout.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Stage scoped Git trust for the workload
-        shell: bash
-        run: |
-          set -eo pipefail
-          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
-          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
-          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
-      - name: Stage the upstream VeOmni Transformers overlay
-        shell: bash
-        run: |
-          set -eo pipefail
-          cat > "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh" <<'VEOMNI_ENV'
-          if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -f /workspace/source/requirements-test.txt ]]; then
-            export CUDA_DEVICE_MAX_CONNECTIONS=1
-            overlay=/tmp/verl-sail-veomni-transformers
-            if [[ ! -f "${overlay}/.ready" ]]; then
-              mkdir -p "${overlay}" || exit "$?"
-              command python3 -m pip install --no-deps --target "${overlay}" 'transformers==5.5.3' || exit "$?"
-              PYTHONPATH="${overlay}${PYTHONPATH:+:${PYTHONPATH}}" command python3 - <<'CHECK_VEOMNI'
-          import inspect
-          import importlib.metadata as metadata
-          from transformers.masking_utils import create_causal_mask
-
-          assert metadata.version("transformers") == "5.5.3"
-          assert metadata.version("veomni") == "0.1.11"
-          assert "cache_position" in inspect.signature(create_causal_mask).parameters
-          print("[veomni] Upstream Transformers 5.5.3 mask API verified")
-          CHECK_VEOMNI
-              status=$?
-              if [[ "${status}" != 0 ]]; then
-                exit "${status}"
-              fi
-              touch "${overlay}/.ready" || exit "$?"
-            fi
-            export PYTHONPATH="${overlay}${PYTHONPATH:+:${PYTHONPATH}}"
-          fi
-          VEOMNI_ENV
-          bash -n "${GITHUB_WORKSPACE}/.sail-veomni-shell-env.sh"
-      # Inherit both training cases, profiler assertions and unfused expert export.
-      - name: Run all upstream VeOmni test steps
-        # Fetch the action before checkout on runners without a shared workspace.
-        uses: flytiger-eco/verl-for-sail/.github/actions/sail-test@7e7efb700df1e6e596b9d72e56108f1d022c5eb2
-        env:
-          BASH_ENV: /workspace/source/.sail-veomni-shell-env.sh
-        with:
-          workflow: e2e_ppo_trainer_veomni_vllm.yml
-          job: e2e_ppo_trainer_veomni_vllm
-          backend: vllm
-          image: ${{ needs.resolve-image.outputs.image }}
-          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
-          timeout-minutes: '60'
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_ppo_trainer_veomni_vllm.yml
+      job: e2e_ppo_trainer_veomni_vllm
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

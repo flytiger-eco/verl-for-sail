@@ -59,79 +59,28 @@ jobs:
   e2e_v1_separate_async_fsdp2:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
-    env:
-      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
-    runs-on: k8s-runner-group-cpu-flytiger
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 1
-      - if: steps.checkout.outcome == 'failure'
-        run: sleep 15
-        shell: bash
-      - if: steps.checkout.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Stage scoped Git trust for the workload
-        shell: bash
-        run: |
-          set -eo pipefail
-          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
-          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
-          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
-      - name: Run upstream V1 separate_async with FSDP2
-        uses: ./.github/actions/sail-test
-        with:
-          workflow: e2e_v1_separate_async.yml
-          job: e2e_v1_separate_async_fsdp2
-          backend: vllm
-          image: ${{ needs.resolve-image.outputs.image }}
-          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
-          timeout-minutes: '60'
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async.yml
+      job: e2e_v1_separate_async_fsdp2
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
   e2e_v1_separate_async_megatron:
-    # Preserve upstream's sequential dependency on the FSDP2 job.
     needs: [resolve-image, e2e_v1_separate_async_fsdp2]
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
-    env:
-      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
-    runs-on: k8s-runner-group-cpu-flytiger
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 1
-      - if: steps.checkout.outcome == 'failure'
-        run: sleep 15
-        shell: bash
-      - if: steps.checkout.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Stage scoped Git trust for the workload
-        shell: bash
-        run: |
-          set -eo pipefail
-          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
-          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
-          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
-      - name: Run upstream V1 separate_async with Megatron
-        uses: ./.github/actions/sail-test
-        with:
-          workflow: e2e_v1_separate_async.yml
-          job: e2e_v1_separate_async_megatron
-          backend: vllm
-          image: ${{ needs.resolve-image.outputs.image }}
-          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
-          timeout-minutes: '60'
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async.yml
+      job: e2e_v1_separate_async_megatron
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

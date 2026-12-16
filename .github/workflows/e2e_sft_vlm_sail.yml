@@ -36,39 +36,14 @@ jobs:
   e2e_sft_vlm:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
-    env:
-      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
-    runs-on: k8s-runner-group-cpu-flytiger
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 1
-      - if: steps.checkout.outcome == 'failure'
-        run: sleep 15
-        shell: bash
-      - if: steps.checkout.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Stage scoped Git trust for the workload
-        shell: bash
-        run: |
-          set -eo pipefail
-          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
-          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
-          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
-      - name: Run upstream Pokemon VLM SFT multi-engine comparison
-        uses: flytiger-eco/verl-for-sail/.github/actions/sail-test@7e7efb700df1e6e596b9d72e56108f1d022c5eb2
-        with:
-          workflow: e2e_sft_vlm.yml
-          job: e2e_sft_vlm
-          backend: vllm
-          image: ${{ needs.resolve-image.outputs.image }}
-          host-volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          models-root: ${{ secrets.PPU_NAS_MODELS_ROOT }}
-          timeout-minutes: '30'
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_sft_vlm.yml
+      job: e2e_sft_vlm
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 30
+      job-timeout-minutes: 60
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

@@ -63,108 +63,14 @@ jobs:
   e2e_v1_separate_async_opd_megatron:
     needs: resolve-image
     if: ${{ needs.resolve-image.outputs.exists == 'true' }}
-    env:
-      XDG_CONFIG_HOME: /workspace/source/.sail-git-config
-    runs-on: k8s-runner-group-cpu-flytiger
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        id: checkout
-        continue-on-error: true
-        with:
-          fetch-depth: 1
-      - if: steps.checkout.outcome == 'failure'
-        run: sleep 15
-        shell: bash
-      - if: steps.checkout.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Stage scoped Git trust for the workload
-        shell: bash
-        run: |
-          set -eo pipefail
-          mkdir -p "${GITHUB_WORKSPACE}/.sail-git-config/git"
-          printf '[safe]\n\tdirectory = /workspace/source\n' > "${GITHUB_WORKSPACE}/.sail-git-config/git/config"
-          git config --file "${GITHUB_WORKSPACE}/.sail-git-config/git/config" --get-all safe.directory
-      - name: Stage live per-process collective evidence
-        shell: bash
-        run: |
-          cat > "${GITHUB_WORKSPACE}/.sail-collective-shell-env.sh" <<'COLLECTIVE_ENV'
-          if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
-            export RAY_DEDUP_LOGS=0
-            export TORCH_NCCL_TRACE_BUFFER_SIZE=2000 TORCH_NCCL_DUMP_ON_TIMEOUT=1 TORCH_NCCL_DESYNC_DEBUG=1
-            if [[ ! -f /tmp/sail-collective-observer.py ]]; then
-              command -v py-spy >/dev/null || env -u BASH_ENV python3 -m pip install 'py-spy==0.4.1'
-              cat > /tmp/sail-collective-observer.py <<'OBSERVER'
-          import fcntl
-          import os
-          import subprocess
-          import time
-          from pathlib import Path
-
-          lock = open('/tmp/sail-collective-observer.lock', 'w')
-          try:
-              fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-          except BlockingIOError:
-              raise SystemExit(0)
-          # Stream before external pod deletion; do not signal or alter any worker.
-          for delay in (480, 480, 480):
-              time.sleep(delay)
-              print('[collective-live] process and Python/native stack snapshot', flush=True)
-              result = subprocess.run(['ps', '-eo', 'pid,ppid,stat,wchan:32,comm'], capture_output=True, timeout=10)
-              print(result.stdout.decode(errors='replace')[-16384:], flush=True)
-              for proc in sorted(Path('/proc').glob('[0-9]*'), key=lambda item: int(item.name)):
-                  try:
-                      command = (proc / 'cmdline').read_bytes().replace(b'\0', b' ')
-                      if proc.name == str(os.getpid()) or not any(marker in command for marker in (b'ray::', b'default_worker.py', b'verl.trainer')):
-                          continue
-                      # Never print arbitrary command-line arguments or environment values.
-                      print(f'[collective-live] pid={proc.name} comm={(proc / "comm").read_text().strip()}', flush=True)
-                      result = subprocess.run(['py-spy', 'dump', '--pid', proc.name, '--native'], capture_output=True, timeout=5)
-                      print(f'[collective-live] stack exit={result.returncode}', flush=True)
-                      print((result.stdout + result.stderr).decode(errors='replace')[-16384:], flush=True)
-                  except (OSError, subprocess.TimeoutExpired) as error:
-                      print(f'[collective-live] {type(error).__name__}', flush=True)
-          OBSERVER
-              env -u BASH_ENV python3 -u /tmp/sail-collective-observer.py &
-            fi
-          fi
-          COLLECTIVE_ENV
-          bash -n "${GITHUB_WORKSPACE}/.sail-collective-shell-env.sh"
-      # Preserve the student and both teachers, including the 4/2/2 card split.
-      - name: Run upstream multi-teacher V1 separate_async OPD
-        uses: flytiger-eco/shared-workflows/cluster-task@main
-        env:
-          BASH_ENV: /workspace/source/.sail-collective-shell-env.sh
-        with:
-          nnodes: '0'
-          nproc_per_node: '8'
-          launch_mode: each-node
-          node_selector: board-type=ZW-M890P
-          namespace: ppu-sched
-          source_dir: /workspace/source
-          image: ${{ needs.resolve-image.outputs.image }}
-          host_volumes: ${{ secrets.PPU_HOST_VOLUMES }}
-          timeout_minutes: '30'
-          cleanup_policy: always
-          dmesg_policy: on_failure
-          container_options: |
-            shm_size: "64Gi"
-          # Avoid stalls in the Inductor compile pool during SwiGLU backward.
-          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_IMAGE_BACKEND=vllm,TORCHINDUCTOR_COMPILE_THREADS=1
-          setup_command: |
-            set -eo pipefail
-            cd /workspace/source
-            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
-            export VERL_USE_UV=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-            python3 -m pip install -r requirements-test.txt 'PyYAML==6.0.3'
-            python3 -m pip install --no-deps --no-build-isolation -e .
-            python3 scripts/ci/run_sail_workflow.py --workflow e2e_v1_separate_async_opd.yml --job e2e_v1_separate_async_opd_megatron --prepare-only
-          command: |
-            set -eo pipefail
-            cd /workspace/source
-            export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
-            python3 scripts/ci/run_sail_workflow.py --workflow e2e_v1_separate_async_opd.yml --job e2e_v1_separate_async_opd_megatron
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async_opd.yml
+      job: e2e_v1_separate_async_opd_megatron
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 30
+      job-timeout-minutes: 60
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
