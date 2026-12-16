@@ -4,7 +4,7 @@ name: sgl_sail
 
 on:
   push:
-    branches: [main, v0.*]
+    branches: [main, v0.*, v091-ci-test]
     paths:
       - "**/*.py"
       - ".github/workflows/sgl_sail.yml"
