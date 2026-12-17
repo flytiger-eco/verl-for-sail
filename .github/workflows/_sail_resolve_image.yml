@@ -8,6 +8,10 @@ on:
       backend:
         type: string
         required: true
+      prefer-current-build:
+        description: Wait for a matching image build even on v091-ci-test (PPU unit tests)
+        type: boolean
+        default: false
     outputs:
       image:
         description: Published immutable image reference
@@ -84,6 +88,7 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SHA: ${{ github.sha }}
+          PREFER_CURRENT_BUILD: ${{ inputs.prefer-current-build }}
           REF_NAME: ${{ github.ref_name }}
           IMAGE_BACKEND: ${{ inputs.backend }}
         with:
@@ -104,7 +109,7 @@ jobs:
             const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
             const isFork = isPR && headRepo !== baseRepo;
             // Integration tests reuse existing publications from this exact branch.
-            const reusePublished = (isPR ? baseRef : refName) === 'v091-ci-test';
+            const reusePublished = process.env.PREFER_CURRENT_BUILD !== 'true' && (isPR ? baseRef : refName) === 'v091-ci-test';
             const matchesPR = r =>
               r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
               (r.pull_requests || []).some(p => p.number === Number(prNum));
@@ -174,7 +179,7 @@ jobs:
                 return;
               }
               if (build.conclusion !== 'success') {
-                core.setFailed(`image build ended ${build.conclusion}; E2E cannot run`);
+                core.setFailed(`image build ended ${build.conclusion}; tests cannot run`);
                 return;
               }
               const image = await publishedImage(build);

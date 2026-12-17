@@ -4,6 +4,12 @@ name: e2e_v1_separate_async_opd_sail
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Enable extra collective tracing and stack snapshots for OPD
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main, v0.*, v091-ci-test]
     paths:
@@ -67,6 +73,7 @@ jobs:
     with:
       workflow: e2e_v1_separate_async_opd.yml
       job: e2e_v1_separate_async_opd_megatron
+      diagnostics: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics || false }}
       backend: vllm
       image: ${{ needs.resolve-image.outputs.image }}
       timeout-minutes: 30

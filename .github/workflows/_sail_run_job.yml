@@ -3,8 +3,14 @@
 name: Sail upstream test job
 
 on:
+  # Direct dispatch only exercises the profiler adapter on CPU.
+  workflow_dispatch:
   workflow_call:
     inputs:
+      diagnostics:
+        description: Collect extra traces on explicit diagnostic runs
+        type: boolean
+        default: false
       workflow:
         description: Upstream workflow filename
         required: true
@@ -52,14 +58,14 @@ permissions:
 jobs:
   run-upstream:
     if: >-
-      ${{ github.repository_owner == 'flytiger-eco' &&
+      ${{ inputs.workflow != '' && github.repository_owner == 'flytiger-eco' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) }}
     name: ${{ inputs.job }}
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes || 90 }}
     steps:
       - uses: actions/checkout@v4
         id: checkout
@@ -112,31 +118,6 @@ jobs:
 
       # Stage only the hooks used by this job. The cluster action archives the
       # checkout after these steps, so each pod receives its own isolated files.
-      - name: Stage isolated Transformers kernel dependencies
-        if: inputs.job == 'model_rmpad'
-        shell: bash
-        run: |
-          set -eo pipefail
-          cat > "${GITHUB_WORKSPACE}/.sail-job-env.sh" <<'BASH'
-          python3() {
-            if [[ "$*" == *"transformers==4.54.1"* ]]; then
-              if [[ $# -ne 9 || "$1" != '-m' || "$2" != 'pip' ||
-                    "$3" != 'install' || "$4" != '--no-deps' ||
-                    "$5" != '--target' || "$7" != 'transformers==4.54.1' ||
-                    "$8" != 'tokenizers==0.21.4' || "$9" != 'huggingface-hub==0.36.2' ]]; then
-                printf '%s\n' 'Unsupported Transformers overlay install command' >&2
-                return 1
-              fi
-              printf '%s\n' '[model] Install kernels==0.10.0 only in the Transformers 4.54.1 overlay'
-              command python3 "$@" 'kernels==0.10.0' || return "$?"
-              PYTHONPATH="${6}${PYTHONPATH:+:${PYTHONPATH}}" command python3 -c \
-                "import importlib.metadata as m; assert m.version('transformers') == '4.54.1'; assert m.version('huggingface-hub') == '0.36.2'; assert m.version('kernels') == '0.10.0'; from kernels import get_kernel; from transformers.modeling_utils import PreTrainedModel; print('[model] Isolated Transformers and kernel imports passed')"
-            else
-              command python3 "$@"
-            fi
-          }
-          BASH
-          bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
       - name: Stage the upstream VeOmni Transformers overlay
         if: inputs.workflow == 'e2e_ppo_trainer_veomni_vllm.yml'
         shell: bash
@@ -169,56 +150,14 @@ jobs:
           fi
           VEOMNI_ENV
           bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
-      - name: Stage Pod-local TCPStore ownership evidence
+      - name: Stage failure diagnostics for reward model
         if: inputs.workflow == 'reward_model_vllm.yml'
         shell: bash
         run: |
           set -eo pipefail
-          cat > "${GITHUB_WORKSPACE}/.sail-reward-sockets.py" <<'SOCKET_WATCH'
-          import fcntl
-          import shutil
-          import subprocess
-          import time
-          from pathlib import Path
-
-          root = Path('/tmp/verl-sail-reward')
-          root.mkdir(exist_ok=True)
-          lock = (root / 'sockets.lock').open('w')
-          try:
-              fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-          except BlockingIOError:
-              raise SystemExit(0)
-          ss = shutil.which('ss')
-          if not ss:
-              raise SystemExit('[reward-sockets] ss is unavailable')
-          help_result = subprocess.run([ss, '--help'], capture_output=True, text=True, timeout=10)
-          commands = [[ss, '-tanp']]
-          if '--bound-inactive' in help_result.stdout + help_result.stderr:
-              commands.append([ss, '-tanp', '--bound-inactive'])
-          deadline = time.monotonic() + 2100
-          previous = None
-          while time.monotonic() < deadline:
-              try:
-                  snapshots = []
-                  for command in commands:
-                      result = subprocess.run(command, capture_output=True, text=True, timeout=10)
-                      snapshots.append(f'{command!r} exit={result.returncode}\n{result.stdout}{result.stderr}')
-                  snapshot = '\n'.join(snapshots)
-                  if snapshot != previous:
-                      print(f'[reward-sockets] time={time.time():.3f}\n{snapshot}', flush=True)
-                      previous = snapshot
-              except (OSError, subprocess.TimeoutExpired) as error:
-                  print(f'[reward-sockets] {error}', flush=True)
-              time.sleep(5)
-          SOCKET_WATCH
           cat > "${GITHUB_WORKSPACE}/.sail-job-env.sh" <<'REWARD_ENV'
           if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
             export RAY_DEDUP_LOGS=0
-            # The image lacks ss; install it before starting TCPStore ownership sampling.
-            command -v ss >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends iproute2; }
-            mkdir -p /tmp/verl-sail-reward
-            python3 -u /workspace/source/.sail-reward-sockets.py \
-              >> /tmp/verl-sail-reward/sockets.log 2>&1 < /dev/null &
             sail_reward_diagnostics() {
               status=$?
               trap - EXIT
@@ -226,8 +165,8 @@ jobs:
                 set +e
                 echo "[reward-diagnostics] workload failed: exit=${status}"
                 timeout 15 ps -eo pid,ppid,stat,etime,comm
-                timeout 15 ss -tanp
-                for log in /tmp/verl-sail-reward/sockets.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/worker-*.err; do
+                if command -v ss >/dev/null; then timeout 15 ss -tanp; else head -n 80 /proc/net/tcp{,6}; fi
+                for log in /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/worker-*.err; do
                   [[ ! -f "$log" ]] || { echo "[reward-diagnostics] ${log}"; tail -n 200 "$log"; }
                 done
               fi
@@ -238,7 +177,7 @@ jobs:
           REWARD_ENV
           bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
       - name: Stage live per-process collective evidence
-        if: inputs.workflow == 'e2e_v1_separate_async_opd.yml'
+        if: inputs.diagnostics && (inputs.workflow == 'e2e_v1_separate_async_opd.yml' || (inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b'))
         shell: bash
         run: |
           cat > "${GITHUB_WORKSPACE}/.sail-job-env.sh" <<'COLLECTIVE_ENV'
@@ -283,719 +222,8 @@ jobs:
           fi
           COLLECTIVE_ENV
           bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
-      - name: Stage real Asight collection for Ray
-        if: inputs.workflow == 'e2e_ppo_trainer_megatron_vllm.yml' || inputs.job == 'e2e_ppo_trainer_megatron-moe-expert-parallel'
-        shell: bash
-        run: |
-          set -eo pipefail
-          cat > "${GITHUB_WORKSPACE}/.sail-job-env.sh" <<'ASYS_ENV'
-          if [[ "${SAIL_IMAGE_BACKEND:-}" == 'vllm' && -d /workspace/source ]]; then
-            export PROFILE_ENABLE=True PROFILE_STEPS='[1]'
-            export RAY_DEDUP_LOGS=0
-            # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
-            # Leave room for rollout/reward actors while bounding idle profiled workers.
-            export RAY_OVERRIDE_RESOURCES='{"CPU":64}' RAY_num_workers_soft_limit=8
-            # Start workers on demand; never cap the actors required by the tests.
-            export RAY_enable_worker_prestart=0 RAY_prestart_worker_first_driver=0
-            # Trace collector startup without changing its parentage or exit status.
-            command -v strace >/dev/null || { env -u BASH_ENV apt-get update && env -u BASH_ENV apt-get install -y --no-install-recommends strace; }
-            export SAIL_ASYS_SYSCALL_EVIDENCE=1
-            sail_failure_diagnostics() {
-              status=$?
-              trap - EXIT
-              if [[ "$status" != 0 ]]; then
-                set +e
-                set +x
-                # Diagnostics must not recursively source this hook in child shells.
-                unset BASH_ENV
-                echo "[sail-diagnostics] workload failed: exit=${status}"
-                timeout 15 ps -eo pid,ppid,stat,etime,comm
-                timeout 15 asys sessions list
-                for log in /tmp/verl-sail-asys/session-*.collector.log /tmp/verl-sail-asys/session-*.collector.exit.json /tmp/verl-sail-asys/session-*.startup /tmp/verl-sail-asys/session-*.evidence /tmp/verl-sail-asys/lifecycle.log /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/raylet.out /tmp/ray/session_latest/logs/runtime_env_agent.log /tmp/ray/session_latest/logs/worker-*.err /tmp/ray/session_latest/logs/worker-*.out /tmp/ray/session_latest/logs/python-core-worker-*.log; do
-                  if [[ -f "$log" && -s "$log" ]]; then
-                    echo "[sail-diagnostics] ${log}: first 60 lines"
-                    head -n 60 "$log"
-                    echo "[sail-diagnostics] ${log}: last 200 lines"
-                    tail -n 200 "$log"
-                  fi
-                done
-              fi
-              exit "$status"
-            }
-            trap sail_failure_diagnostics EXIT
-            if [[ -n "${ASIGHT_HOME:-}" && -f "${ASIGHT_HOME}/envsetup.sh" ]]; then
-              source "${ASIGHT_HOME}/envsetup.sh"
-            elif [[ -n "${PPU_SDK_HOME:-}" && -f "${PPU_SDK_HOME}/asight/envsetup.sh" ]]; then
-              source "${PPU_SDK_HOME}/asight/envsetup.sh"
-            fi
-            export PATH="/tmp/verl-sail-asys:${PATH}"
-            if [[ ! -x /tmp/verl-sail-asys/nsys ]]; then
-              python3 - <<'ASYS_WRAPPER'
-          import shutil
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          asys = shutil.which("asys")
-          if not asys:
-              raise SystemExit("asys executable is missing")
-          subprocess.run([asys, "--version"], check=True, timeout=30)
-          # Read SDK diagnostics around the shared PID-file guard without modifying it.
-          import re
-          sdk = Path(asys).resolve().parent.parent
-          for binary in (Path(asys), sdk / "bin/traced", sdk / "lib/libhgperf_host.so", sdk / "lib/libhgperf.so"):
-              if not binary.is_file():
-                  continue
-              strings = re.findall(rb"[ -~]{4,}", binary.read_bytes())
-              for index, value in enumerate(strings):
-                  if b"asight_asys.pid" in value:
-                      context = [item.decode("ascii") for item in strings[max(0, index - 6):index + 7]]
-                      print(f"[asys-sdk-pid-guard] {binary}: {context}", flush=True)
-                  if any(marker in value.lower() for marker in (b"sessions resources", b"concurrent tracing", b"max_concurrent", b"sessions_per_uid")):
-                      context = [item.decode("ascii") for item in strings[max(0, index - 3):index + 4]]
-                      print(f"[asys-sdk-session-guard] {binary}: {context}", flush=True)
-          result = subprocess.run([asys, "--help", "profile"], capture_output=True, text=True, timeout=30)
-          help_text = result.stdout + result.stderr
-          print(help_text, flush=True)
-          result.check_returncode()
-          for option in ("hggc-memory-usage", "hggc-graph-trace", "capture-range", "capture-range-end", "kill", "wait", "output", "force-overwrite", "session-new", "multi-node-mode"):
-              if f"--{option}" not in help_text:
-                  raise SystemExit(f"asys profile lacks required option: {option}")
-
-          wrapper = r'''import json
-          import os
-          import re
-          import sys
-          from pathlib import Path
-
-          ASYS_EXECUTABLE = None
-          TRACE_MAP = {"cuda": "hggc", "nvtx": "hgtx", "cublas": "acblas", "cudnn": "acdnn"}
-          ALIASES = {"t": "trace", "o": "output"}
-          OPTIONS = {
-              "trace", "output", "cuda-memory-usage", "cuda-graph-trace",
-              "capture-range", "capture-range-end", "kill", "stop-on-exit",
-          }
-
-
-          def translate(argv):
-              if not argv or argv[0] != "profile":
-                  raise ValueError("Only the CI's nsys profile invocation is supported")
-              options = {}
-              index = 1
-              while index < len(argv):
-                  token = argv[index]
-                  if token == "--":
-                      index += 1
-                      break
-                  if not token.startswith("-"):
-                      break
-                  name, separator, value = token.lstrip("-").partition("=")
-                  name = ALIASES.get(name, name)
-                  if name not in OPTIONS:
-                      raise ValueError(f"Unsupported nsys option: {token}")
-                  if not separator:
-                      index += 1
-                      if index >= len(argv) or argv[index].startswith("-"):
-                          raise ValueError(f"Missing value for nsys option: {token}")
-                      value = argv[index]
-                  if not value or name in options:
-                      raise ValueError(f"Empty or duplicate nsys option: {name}")
-                  options[name] = value
-                  index += 1
-              application = argv[index:]
-              if not application:
-                  raise ValueError("Missing profiled application")
-              traces = []
-              for trace in options.get("trace", "cuda,nvtx,cublas").split(","):
-                  trace = trace.strip()
-                  if trace == "ucx":
-                      print("[warn] asys CI adaptation: UCX tracing is unavailable; omitting ucx", file=sys.stderr)
-                  elif trace in TRACE_MAP:
-                      if TRACE_MAP[trace] not in traces:
-                          traces.append(TRACE_MAP[trace])
-                  else:
-                      raise ValueError(f"Unsupported nsys trace: {trace}")
-              if not traces:
-                  raise ValueError("No supported trace remains")
-              command = ["profile", "--trace", ",".join(traces)]
-              if "cuda-memory-usage" in options:
-                  value = options["cuda-memory-usage"]
-                  if value not in ("true", "false"):
-                      raise ValueError("cuda-memory-usage must be true or false")
-                  command += ["--hggc-memory-usage", "device" if value == "true" else "none"]
-              if "cuda-graph-trace" in options:
-                  if options["cuda-graph-trace"] != "graph":
-                      raise ValueError("Only the CI's graph tracing mode can be adapted")
-                  command += ["--hggc-graph-trace", "graph"]
-              capture = options.get("capture-range", "none")
-              if capture not in ("none", "cudaProfilerApi"):
-                  raise ValueError(f"Unsupported capture range: {capture}")
-              if "capture-range" in options:
-                  command += ["--capture-range", "hggcProfilerApi" if capture == "cudaProfilerApi" else "none"]
-              if "capture-range-end" in options:
-                  value = options["capture-range-end"]
-                  if not re.fullmatch(r"repeat-shutdown:[1-9][0-9]*", value):
-                      raise ValueError(f"Unsupported capture-range-end: {value}")
-                  command += ["--capture-range-end", value]
-              if options.get("kill", "none") != "none":
-                  raise ValueError("The CI collector must not kill the training process")
-              if options.get("stop-on-exit", "true") != "true":
-                  raise ValueError("stop-on-exit=false has no supported CI mapping")
-              command += ["--kill", "none", "--wait", "primary"]
-              output = options.get("output", "worker_process_%p")
-              # Ray's real startup probe keeps its name; no fake report is created.
-              if Path(output).name == "empty":
-                  # Ray repeats its startup probe; only probe reports may be overwritten.
-                  command += ["--force-overwrite", "true"]
-              else:
-                  output += ".worker" if capture == "cudaProfilerApi" else ".controller"
-              command += ["--output", output]
-              return command + application
-
-
-          def self_test():
-              from unittest.mock import patch
-
-              translated = translate([
-                  "profile", "--trace=cuda,nvtx,cublas", "--cuda-memory-usage=true",
-                  "--cuda-graph-trace=graph", "--capture-range=cudaProfilerApi", "--capture-range-end=repeat-shutdown:6",
-                  "--kill=none", "-o", "worker_process_%p", "python", "-m", "trainer",
-              ])
-              assert translated == [
-                  "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "device",
-                  "--hggc-graph-trace", "graph", "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
-                  "--kill", "none", "--wait", "primary", "--output", "worker_process_%p.worker",
-                  "python", "-m", "trainer",
-              ]
-              disabled_memory = translate(["profile", "--cuda-memory-usage=false", "python"])
-              assert disabled_memory[disabled_memory.index("--hggc-memory-usage") + 1] == "none"
-              probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '""'])
-              assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '""']
-              assert probe[probe.index("--force-overwrite") + 1] == "true"
-              assert "--force-overwrite" not in translated
-              for invalid in (
-                  [], ["stats"], ["profile"], ["profile", "--unknown=true", "python"],
-                  ["profile", "-o"], ["profile", "-t", "cuda", "--trace=nvtx", "python"],
-                  ["profile", "--capture-range-end=None", "python"],
-                  ["profile", "--capture-range-end=repeat-shutdown:0", "python"],
-                  ["profile", "--kill=9", "python"], ["profile", "--stop-on-exit=false", "python"],
-                  ["profile", "--cuda-memory-usage=yes", "python"],
-                  ["profile", "--cuda-graph-trace=node", "python"],
-              ):
-                  try:
-                      translate(invalid)
-                  except ValueError:
-                      pass
-                  else:
-                      raise AssertionError(f"Invalid invocation accepted: {invalid}")
-              with patch("os.execv") as execute, patch("os.dup2") as redirect, patch(f"{__name__}.register_session", return_value="sail-self-test"), patch(f"{__name__}.start_observer"), patch(f"{__name__}.run_collector") as collector:
-                  main(["--version"])
-                  execute.assert_called_once_with(ASYS_EXECUTABLE, [ASYS_EXECUTABLE, "--version"])
-                  execute.reset_mock()
-                  main(["profile", "--capture-range=cudaProfilerApi", "python"])
-                  execute.assert_not_called()
-                  assert collector.call_args.args[0][0] == ASYS_EXECUTABLE
-                  assert collector.call_args.args[0][-1] == "python"
-                  assert collector.call_args.args[0][2:6] == ["--session-new", "sail-self-test", "--multi-node-mode", "none"]
-                  assert collector.call_args.args[1] == "sail-self-test"
-                  redirect.assert_called_once_with(2, 1)
-                  redirect.reset_mock()
-                  execute.reset_mock()
-                  main(["profile", "-o", "/tmp/empty", "python", "-c", '""'])
-                  redirect.assert_called_once_with(2, 1)
-                  assert execute.call_args.args[1][-3:] == ["python", "-c", '""']
-                  assert "--multi-node-mode" not in execute.call_args.args[1]
-              application = ["python", "/ray/default_worker.py", "--name=example with spaces"]
-              with patch("os.execvp") as direct, patch(f"{__name__}.register_session") as register:
-                  main(["profile", "--trace=cuda,nvtx", "-o", "worker_process_%p", *application])
-                  direct.assert_called_once_with("python", application)
-                  register.assert_not_called()
-              with patch("os.dup2"), patch(f"{__name__}.register_session", side_effect=["sail-test-1", "sail-test-2"]), patch(f"{__name__}.start_observer"), patch(f"{__name__}.run_collector") as collector:
-                  for _ in range(2):
-                      main(["profile", "--capture-range=cudaProfilerApi", "-o", "worker_process_%p", *application])
-                  reports = [call.args[0][call.args[0].index("--output") + 1] for call in collector.call_args_list]
-                  assert reports == ["worker_process_%p.worker.sail-test-1", "worker_process_%p.worker.sail-test-2"], reports
-                  assert all("--force-overwrite" not in call.args[0] for call in collector.call_args_list)
-              collector_self_test()
-              print("[asys] CI translation and collector exit self-test passed")
-
-
-          def register_session():
-              pid = os.getpid()
-              token = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-              session = f"sail-ci-{pid}-{token}"
-              context = {
-                  "pid": pid, "ppid": os.getppid(), "session": session,
-                  "environment": {key: os.environ.get(key) for key in (
-                      "CUDA_VISIBLE_DEVICES", "LD_PRELOAD", "PYTHONPATH",
-                      "NVTX_INJECTION64_PATH",
-                  )},
-                  # Record unknown injection names only, never arbitrary environment values.
-                  "injection_keys": sorted(key for key in os.environ if any(
-                      marker in key.upper() for marker in ("ASYS", "ASIGHT", "NSIGHT", "INJECT")
-                  )),
-              }
-              print(f"[asys-launch-context] {json.dumps(context)}", file=sys.stderr, flush=True)
-              Path(f"/tmp/verl-sail-asys/session-{pid}-{token}.json").write_text(json.dumps({
-                  "pid": pid, "token": token, "session": session,
-              }))
-              return session
-
-
-          def observe_startup(pid, token, session):
-              import time
-
-              began = time.monotonic()
-              previous = None
-              samples = 0
-              output = Path(f"/tmp/verl-sail-asys/session-{pid}-{token}.startup")
-              with output.open("a") as evidence:
-                  while time.monotonic() - began < 4:
-                      age = time.monotonic() - began
-                      event = {"session": session, "age_ms": int(age * 1000)}
-                      try:
-                          fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                          if fields[19] != token:
-                              event["event"] = "identity_changed"
-                          else:
-                              event["state"] = fields[0]
-                              event["comm"] = Path(f"/proc/{pid}/comm").read_text().strip()
-                              if fields[0] == "Z":
-                                  event["event"] = "zombie"
-                                  if len(fields) > 49:
-                                      event["wait_status"] = int(fields[49])
-                                      event["exit_code"] = os.waitstatus_to_exitcode(event["wait_status"])
-                      except FileNotFoundError:
-                          event["event"] = "reaped_or_missing"
-                      except (OSError, ValueError, IndexError) as error:
-                          event["event"] = "observation_error"
-                          event["error"] = str(error)
-                      phase = sum(age >= threshold for threshold in (0.05, 0.2, 1, 3))
-                      signature = (phase, event.get("state"), event.get("comm"))
-                      if event.get("event") or (signature != previous and samples < 12):
-                          previous = signature
-                          samples += 1
-                          if event.get("state") and not event.get("event"):
-                              try:
-                                  children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-                                  processes = []
-                                  for target in [str(pid), *children[:8]]:
-                                      try:
-                                          proc = Path(f"/proc/{target}")
-                                          state = (proc / "stat").read_text().rsplit(")", 1)[1].split()[0]
-                                          item = {"pid": int(target), "state": state,
-                                                  "comm": (proc / "comm").read_text().strip(),
-                                                  "wchan": (proc / "wchan").read_text().strip()}
-                                          if state == "D":
-                                              try:
-                                                  item["kernel_stack"] = (proc / "stack").read_text()[:2048]
-                                              except OSError:
-                                                  pass
-                                          processes.append(item)
-                                      except (OSError, ValueError, IndexError):
-                                          continue
-                                  event["processes"] = processes
-                              except OSError:
-                                  pass
-                          evidence.write(json.dumps(event) + "\n")
-                          evidence.flush()
-                      if event.get("event"):
-                          break
-                      time.sleep(0.01 if age < 0.25 else 0.05)
-
-
-          def start_observer(session):
-              # Double-fork keeps the observer outside the collector's child tree.
-              pid, token = session.rsplit("-", 2)[1:]
-              try:
-                  child = os.fork()
-              except OSError as error:
-                  print(f"[asys-startup] observer unavailable: {error}", file=sys.stderr, flush=True)
-                  return
-              if child:
-                  os.waitpid(child, 0)
-                  return
-              try:
-                  if os.fork():
-                      os._exit(0)
-                  os.setsid()
-                  with open(os.devnull, "rb+") as sink:
-                      for descriptor in (0, 1, 2):
-                          os.dup2(sink.fileno(), descriptor)
-                  observe_startup(int(pid), token, session)
-              finally:
-                  os._exit(0)
-
-
-          def collector_self_test():
-              import inspect
-              import signal
-              import subprocess
-              import tempfile
-              import textwrap
-
-              # Exercise real exits without requiring Asight or leaving report files.
-              with tempfile.TemporaryDirectory(prefix="sail-collector-test-") as directory:
-                  source = textwrap.dedent(inspect.getsource(run_collector)).replace("/tmp/verl-sail-asys", directory)
-                  prefix = "import json, os, sys\nfrom pathlib import Path\n" + source
-                  cases = (
-                      ("print('collector-test', flush=True)", 0),
-                      ("import sys; print('collector-test', flush=True); sys.exit(7)", 7),
-                      ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", -signal.SIGTERM),
-                      ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'])", 0),
-                      ("import os, signal, time; time.sleep(0.1); os.kill(os.getppid(), signal.SIGTERM); time.sleep(2)", -signal.SIGTERM),
-                  )
-                  cases += (("import time; time.sleep(1.1)", 0),)
-                  for index, (application, expected) in enumerate(cases):
-                      session = f"sail-ci-1-{index}"
-                      if index == 5:
-                          (Path(directory) / f"session-1-{index}.startup").write_bytes(
-                              b"omitted-prefix" + b"x" * 8192 + b"startup-evidence"
-                          )
-                          (Path(directory) / f"session-1-{index}.evidence").write_bytes(b"lifecycle-evidence")
-                      script = prefix + f"\nrun_collector([sys.executable, '-c', {application!r}], {session!r})\n"
-                      result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=5)
-                      assert result.returncode == expected, (index, result.returncode, result.stderr)
-                      evidence = json.loads((Path(directory) / f"session-1-{index}.collector.exit.json").read_text())
-                      assert evidence["returncode"] == expected, evidence
-                      assert evidence["signal"] == (-expected if expected < 0 else None), evidence
-                      assert b"[asys-collector-exit]" in result.stderr
-                      if index == 5:
-                          assert b"[asys-live-evidence]" in result.stderr
-                          assert b"startup-evidence" in result.stderr
-                          assert b"lifecycle-evidence" in result.stderr
-                          assert b"omitted-prefix" not in result.stderr
-                      if index < 2:
-                          assert b"collector-test" in result.stderr
-                          assert b"collector-test" in (Path(directory) / f"session-1-{index}.collector.log").read_bytes()
-
-
-          def run_collector(command, session):
-              import shutil
-              import signal
-              import subprocess
-              import time
-
-              pid, token = session.rsplit("-", 2)[1:]
-              log = Path(f"/tmp/verl-sail-asys/session-{pid}-{token}.collector.log")
-              # Ray registers workers by worker ID, not the launcher PID. Keep the
-              # collector in its original process group and observe its actual exit.
-              if os.environ.get("SAIL_ASYS_SYSCALL_EVIDENCE") == "1" and Path(command[0]).name == "asys":
-                  tracer = shutil.which("strace")
-                  if not tracer:
-                      raise RuntimeError("strace is required for collector startup evidence")
-                  try:
-                      value = Path("/tmp/asight_asys.pid").read_text()[:256].strip()
-                      identity = {"pid_file": value if re.fullmatch(r"[0-9\s]+", value) else "non-numeric"}
-                      if value.isdecimal() and int(value) > 0:
-                          identity["owner_comm"] = Path(f"/proc/{int(value)}/comm").read_text().strip()
-                      print(f"[asys-pid-evidence] {json.dumps(identity)}", file=sys.stderr, flush=True)
-                  except (OSError, ValueError) as error:
-                      print(f"[asys-pid-evidence] {error}", file=sys.stderr, flush=True)
-                  # -D leaves the collector as our direct child; no payloads or env values are traced.
-                  command = [tracer, "-D", "-ff", "-tt", "-s", "128", "-o", str(log.with_suffix(".syscall")),
-                             "-e", "trace=openat,connect,bind,listen,fcntl,flock,kill,clone,clone3,fork,vfork,execve,exit,exit_group,wait4,waitid",
-                             "--", *command]
-              with log.open("wb") as output, log.open("rb") as reader:
-                  process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-                  previous = {}
-                  began = time.monotonic()
-                  next_observation = began
-                  positions = {}
-                  snapshot_done = False
-                  import fcntl
-                  stream_lock = (log.parent / "live-stream.lock").open("a")
-
-                  def observe():
-                      nonlocal snapshot_done
-                      # Stream bounded evidence before an external pod timeout removes it.
-                      records = [log.parent / f"session-{pid}-{token}{suffix}" for suffix in (".startup", ".evidence")]
-                      try:
-                          # Elect one live collector to stream shared lifecycle evidence.
-                          fcntl.flock(stream_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                          records.append(log.parent / "lifecycle.log")
-                      except BlockingIOError:
-                          pass
-                      for record in records:
-                          try:
-                              with record.open("rb") as evidence:
-                                  evidence.seek(0, os.SEEK_END)
-                                  end = evidence.tell()
-                                  start = max(positions.get(record, 0), end - 8192)
-                                  evidence.seek(start)
-                                  chunk = evidence.read(8192)
-                              positions[record] = end
-                              if chunk:
-                                  print(f"[asys-live-evidence] {record}", file=sys.stderr, flush=True)
-                                  sys.stderr.buffer.write(chunk)
-                                  sys.stderr.buffer.flush()
-                          except OSError:
-                              pass
-                      if snapshot_done or time.monotonic() - began < 60:
-                          return
-                      snapshot_done = True
-                      try:
-                          # One scheduler snapshot per pod, not one per idle worker.
-                          with (log.parent / "runtime.snapshot").open("x") as marker:
-                              marker.write(session)
-                      except OSError:
-                          return
-                      for diagnostic in (["ray", "status"], ["ps", "-eo", "pid,ppid,stat,wchan:32,comm"]):
-                          try:
-                              result = subprocess.run(diagnostic, capture_output=True, timeout=5)
-                              print(f"[asys-runtime-evidence] {diagnostic!r} exit={result.returncode}", file=sys.stderr, flush=True)
-                              sys.stderr.buffer.write((result.stdout + result.stderr)[-16384:])
-                              sys.stderr.buffer.flush()
-                          except (OSError, subprocess.TimeoutExpired) as error:
-                              print(f"[asys-runtime-evidence] {error}", file=sys.stderr, flush=True)
-                      records = [log.parent / "lifecycle.log"]
-                      records += [Path("/tmp/ray/session_latest/logs") / name for name in (
-                          "raylet.err", "raylet.out", "runtime_env_agent.log",
-                      )]
-                      records += sorted(log.parent.glob("session-*.collector.syscall.*"))[:8]
-                      for record in records:
-                          try:
-                              with record.open("rb") as evidence:
-                                  evidence.seek(0, os.SEEK_END)
-                                  evidence.seek(max(0, evidence.tell() - 8192))
-                                  chunk = evidence.read(8192)
-                              print(f"[asys-runtime-evidence] {record}: bounded tail", file=sys.stderr, flush=True)
-                              sys.stderr.buffer.write(chunk)
-                              sys.stderr.buffer.flush()
-                          except OSError:
-                              pass
-
-                  def forward(number, frame):
-                      try:
-                          process.send_signal(number)
-                      except ProcessLookupError:
-                          pass
-
-                  for number in (signal.SIGTERM, signal.SIGINT):
-                      previous[number] = signal.signal(number, forward)
-                  try:
-                      while True:
-                          chunk = reader.read(65536)
-                          if chunk:
-                              sys.stderr.buffer.write(chunk)
-                              sys.stderr.buffer.flush()
-                          status = process.poll()
-                          if status is not None:
-                              break
-                          if time.monotonic() >= next_observation:
-                              observe()
-                              next_observation = time.monotonic() + 1
-                          time.sleep(0.05)
-                      status = process.wait()
-                      sys.stderr.buffer.write(reader.read())
-                      sys.stderr.buffer.flush()
-                  finally:
-                      for number, handler in previous.items():
-                          signal.signal(number, handler)
-              evidence = {"session": session, "collector_pid": process.pid,
-                          "returncode": status, "signal": -status if status < 0 else None}
-              log.with_suffix(".exit.json").write_text(json.dumps(evidence))
-              print(f"[asys-collector-exit] {json.dumps(evidence)}", file=sys.stderr, flush=True)
-              if status:
-                  for trace in sorted(log.parent.glob(log.with_suffix(".syscall").name + ".*"))[:16]:
-                      try:
-                          lines = trace.read_text(errors="replace").splitlines()
-                          print(f"[asys-syscall-evidence] {trace}\n" + "\n".join(lines[:60] + lines[-100:]), file=sys.stderr, flush=True)
-                      except OSError as error:
-                          print(f"[asys-syscall-evidence] {error}", file=sys.stderr, flush=True)
-              # Preserve both nonzero exit codes and the original terminating signal.
-              if status < 0:
-                  number = -status
-                  if number not in (signal.SIGKILL, signal.SIGSTOP):
-                      signal.signal(number, signal.SIG_DFL)
-                  os.kill(os.getpid(), number)
-              raise SystemExit(status if status >= 0 else 128 - status)
-
-
-          def main(argv):
-              if argv == ["--self-test"]:
-                  self_test()
-                  return
-              if argv in (["--version"], ["-v"]):
-                  command = [ASYS_EXECUTABLE, "--version"]
-              else:
-                  command = [ASYS_EXECUTABLE] + translate(argv)
-              if "--output" in command:
-                  output_index = command.index("--output") + 1
-                  output = command[output_index]
-                  # Ray children inherit the controller options. Start them directly,
-                  # keeping the worker collector and Ray's "empty" probe intact.
-                  if output.endswith(".controller"):
-                      application = command[output_index + 1:]
-                      return os.execvp(application[0], application)
-                  collector_options = ["--session-new", register_session()]
-                  if Path(output).name != "empty":
-                      # Reserve a distinct report name before Asight resolves the target PID.
-                      command[output_index] = f"{output}.{collector_options[1]}"
-                      # Ray already launches one profiler per worker. Node-wide Ray mode
-                      # acquires a shared daemon PID lock and rejects concurrent collectors.
-                      collector_options += ["--multi-node-mode", "none"]
-                      start_observer(collector_options[1])
-                  command[2:2] = collector_options
-                  # Include collector startup errors even before a Ray worker registers.
-                  os.dup2(2, 1)
-              print(f"[asys] launching real collector: {command!r}", file=sys.stderr, flush=True)
-              if "--output" in command and Path(output).name != "empty":
-                  run_collector(command, collector_options[1])
-                  return
-              os.execv(ASYS_EXECUTABLE, command)
-
-
-          if __name__ == "__main__":
-              main(sys.argv[1:])
-          '''
-          wrapper = wrapper.replace("ASYS_EXECUTABLE = None", f"ASYS_EXECUTABLE = {asys!r}")
-          path = Path("/tmp/verl-sail-asys/nsys")
-          path.parent.mkdir(parents=True, exist_ok=True)
-          path.write_text(f"#!{sys.executable}\n" + wrapper)
-          path.chmod(0o755)
-          subprocess.run([str(path), "--self-test"], check=True)
-          lifecycle = r'''import fcntl
-          import json
-          import os
-          import subprocess
-          import sys
-          import time
-          import re
-          from pathlib import Path
-
-          def owned_sessions(executable, session):
-              result = subprocess.run([executable, "sessions", "list"], capture_output=True, text=True, timeout=20)
-              result.check_returncode()
-              # Match the exact owned name and its observed sampling child, not a prefix.
-              names = set(re.findall(r"sail-ci-[0-9]+-[0-9]+(?:#[A-Za-z0-9_.-]+)?", result.stdout))
-              owned = sorted(names.intersection({session, session + "#sample"}))
-              print(f"[asys-lifecycle] inventory for {session}: count={len(names)} owned={owned!r} names={sorted(names)[:128]!r}", flush=True)
-              return owned
-
-          def finalize_owned(executable, session):
-              names = owned_sessions(executable, session)
-              for name in names:
-                  # shutdown can discard a live trace: require a successful save first.
-                  for operation in ("stop", "shutdown"):
-                      result = subprocess.run([executable, operation, "--session", name], timeout=20)
-                      print(f"[asys-lifecycle] {name} {operation} exit={result.returncode}", flush=True)
-                      if result.returncode:
-                          return False
-              return not owned_sessions(executable, session)
-
-          if sys.argv[1:] == ["--self-test"]:
-              from unittest.mock import patch
-              from subprocess import CompletedProcess
-              session = "sail-ci-1-2"
-              listed = CompletedProcess([], 0, f"{session}#sample\n{session}0\nsail-ci-3-4#sample\n")
-              empty = CompletedProcess([], 0, "")
-              ok = CompletedProcess([], 0)
-              failed = CompletedProcess([], 7)
-              with patch("subprocess.run", side_effect=[listed, ok, ok, empty]) as run:
-                  assert finalize_owned("asys", session)
-                  assert run.call_args_list[1].args[0] == ["asys", "stop", "--session", session + "#sample"]
-                  assert run.call_args_list[2].args[0] == ["asys", "shutdown", "--session", session + "#sample"]
-              with patch("subprocess.run", side_effect=[listed, failed]) as run:
-                  assert not finalize_owned("asys", session)
-                  assert run.call_count == 2
-              with patch("subprocess.run", side_effect=[listed, ok, failed]):
-                  assert not finalize_owned("asys", session)
-              with patch("subprocess.run", return_value=CompletedProcess([], 7, "")):
-                  try:
-                      finalize_owned("asys", session)
-                  except subprocess.CalledProcessError:
-                      pass
-                  else:
-                      raise AssertionError("Failed session inventory was accepted")
-              print("[asys-lifecycle] ownership and save-before-shutdown self-test passed")
-              raise SystemExit(0)
-
-          root = Path("/tmp/verl-sail-asys")
-          lock = (root / "lifecycle.lock").open("w")
-          try:
-              fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-          except BlockingIOError:
-              raise SystemExit(0)
-          deadline = time.monotonic() + 7500
-          exited = {}
-          attempts = {}
-          observations = {}
-          while time.monotonic() < deadline:
-              for record in root.glob("session-*.json"):
-                  if record.name.endswith(".collector.exit.json"):
-                      continue
-                  try:
-                      closed = record.with_suffix(".closed")
-                      if closed.exists():
-                          continue
-                      data = json.loads(record.read_text())
-                      pid, token = data["pid"], data["token"]
-                      if type(pid) is not int or pid <= 0 or not isinstance(token, str) or not token.isdigit():
-                          raise ValueError("Invalid collector process identity")
-                      if data["session"] != f"sail-ci-{pid}-{token}" or record.name != f"session-{pid}-{token}.json":
-                          raise ValueError("Unexpected session ownership record")
-                      try:
-                          fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                          if fields[19] == token and fields[0] != "Z":
-                              # Observe before Ray's registration deadline, without touching the process.
-                              age = time.monotonic() - observations.setdefault(record, (time.monotonic(), -1))[0]
-                              phase = sum(age >= threshold for threshold in (20, 45, 60))
-                              if observations[record][1] != phase:
-                                  observations[record] = (observations[record][0], phase)
-                                  try:
-                                      children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-                                      processes = []
-                                      for candidate in [str(pid)] + children[:16]:
-                                          proc = Path("/proc") / candidate
-                                          try:
-                                              stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-                                              processes.append({
-                                                  "pid": int(candidate), "ppid": int(stat[1]), "state": stat[0],
-                                                  "comm": (proc / "comm").read_text().strip(),
-                                                  "wchan": (proc / "wchan").read_text().strip(),
-                                              })
-                                          except OSError:
-                                              continue
-                                      with record.with_suffix(".evidence").open("a") as evidence:
-                                          evidence.write(json.dumps({"session": data["session"], "phase": phase, "processes": processes}) + "\n")
-                                  except OSError as error:
-                                      print(f"[asys-evidence] {error}", flush=True)
-                              exited.pop(record, None)
-                              continue
-                      except FileNotFoundError:
-                          pass
-                      # Wait after observing exit, not after launch, for report finalization.
-                      now = time.monotonic()
-                      if now - exited.setdefault(record, now) < 60:
-                          continue
-                      if now - attempts.get(record, 0) < 60:
-                          continue
-                      attempts[record] = now
-                      print(f"[asys-lifecycle] finalizing exited collector: {data['session']}", flush=True)
-                      # The parent may be gone while its #sample tracing session remains.
-                      if finalize_owned(sys.argv[1], data["session"]):
-                          closed.touch()
-                  except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
-                      print(f"[asys-lifecycle] {error}", flush=True)
-              time.sleep(5)
-          '''
-          reaper = path.parent / "lifecycle.py"
-          reaper.write_text(lifecycle)
-          subprocess.run([sys.executable, str(reaper), "--self-test"], check=True)
-          with (path.parent / "lifecycle.log").open("a") as log:
-              subprocess.Popen([sys.executable, str(reaper), asys], stdout=log, stderr=log)
-          ASYS_WRAPPER
-              status=$?
-              if [[ "${status}" != 0 ]]; then
-                exit "${status}"
-              fi
-            fi
-          fi
-          ASYS_ENV
-          bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
       - name: Stage persistent collective evidence wrapper
-        if: inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b'
+        if: inputs.diagnostics && inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b'
         shell: bash
         env:
           EVIDENCE_SHA: ${{ github.sha }}
@@ -1118,7 +346,6 @@ jobs:
               save_json(root / 'manifest.json', metadata)
               prefix = Path('/tmp') / f'sail-fsdp-dump-{os.getpid()}-'
               env = dict(os.environ, PYTHONUNBUFFERED='1', RAY_DEDUP_LOGS='0',
-                         CUDA_DEVICE_MAX_CONNECTIONS='1',
                          TORCH_NCCL_TRACE_BUFFER_SIZE='2000', TORCH_NCCL_DUMP_ON_TIMEOUT='1',
                          TORCH_NCCL_DESYNC_DEBUG='1', TORCH_NCCL_DEBUG_INFO_TEMP_FILE=str(root / 'collectives' / 'trace_'),
                          TORCH_NCCL_DEBUG_INFO_PIPE_FILE=str(prefix))
@@ -1239,78 +466,376 @@ jobs:
               else:
                   raise SystemExit(run(sys.argv[2:]))
           EVIDENCE
-          python3 - <<'COMPILE'
-          from pathlib import Path
-          compile(Path('.sail-collective-evidence.py').read_text(), '.sail-collective-evidence.py', 'exec')
-          COMPILE
-      - name: Stage per-rank collective failure evidence
-        if: inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b'
+      - name: Stage real Asight collection for Ray
+        if: inputs.workflow == 'e2e_ppo_trainer_megatron_sglang.yml' || inputs.workflow == 'e2e_ppo_trainer_megatron_vllm.yml' || inputs.job == 'e2e_ppo_trainer_megatron-moe-expert-parallel'
         shell: bash
-        run: |
-          cat > "${GITHUB_WORKSPACE}/.sail-job-env.sh" <<'COLLECTIVE_ENV'
-          if [[ "${SAIL_IMAGE_BACKEND:-}" == vllm && -d /workspace/source ]]; then
-            export RAY_DEDUP_LOGS=0
-            export TORCH_NCCL_TRACE_BUFFER_SIZE=2000 TORCH_NCCL_DUMP_ON_TIMEOUT=1 TORCH_NCCL_DESYNC_DEBUG=1
-            if [[ ! -f /tmp/sail-collective-observer.py ]]; then
-              command -v py-spy >/dev/null || env -u BASH_ENV python3 -m pip install 'py-spy==0.4.1'
-              cat > /tmp/sail-collective-observer.py <<'OBSERVER'
+        run: &stage-asight |
+          set -eo pipefail
+          mkdir -p .sail-asight
+          cat > .sail-asight/adapter.py <<'PY_ASYS'
+          #!/usr/bin/env python3
+          import csv
           import fcntl
+          import json
           import os
+          import re
+          import shutil
+          import signal
           import subprocess
+          import sys
+          import tempfile
           import time
           from pathlib import Path
 
-          lock = open('/tmp/sail-collective-observer.lock', 'w')
-          try:
-              fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-          except BlockingIOError:
-              raise SystemExit(0)
-          # Read stacks without stopping workers; retain evidence before pod deletion.
-          for delay in (480, 480, 480):
-              time.sleep(delay)
-              print('[collective-live] process and nonblocking Python stack snapshot', flush=True)
-              result = subprocess.run(['ps', '-eo', 'pid,ppid,stat,wchan:32,comm'], capture_output=True, timeout=10)
-              print(result.stdout.decode(errors='replace')[-16384:], flush=True)
-              for proc in sorted(Path('/proc').glob('[0-9]*'), key=lambda item: int(item.name)):
-                  try:
-                      command = (proc / 'cmdline').read_bytes().replace(b'\0', b' ')
-                      if proc.name == str(os.getpid()) or not any(marker in command for marker in (b'ray::', b'default_worker.py', b'verl.trainer')):
-                          continue
-                      # Never print arbitrary command-line arguments or environment values.
-                      print(f'[collective-live] pid={proc.name} comm={(proc / "comm").read_text().strip()}', flush=True)
-                      result = subprocess.run(['py-spy', 'dump', '--pid', proc.name, '--nonblocking'], capture_output=True, timeout=5)
-                      print(f'[collective-live] stack exit={result.returncode}', flush=True)
-                      print((result.stdout + result.stderr).decode(errors='replace')[-16384:], flush=True)
-                  except (OSError, subprocess.TimeoutExpired) as error:
-                      print(f'[collective-live] {type(error).__name__}', flush=True)
-          OBSERVER
-              env -u BASH_ENV python3 -u /tmp/sail-collective-observer.py &
-            fi
-            sail_collective_diagnostics() {
-              status=$?
-              trap - EXIT
-              if [[ "$status" != 0 ]]; then
-                set +e
-                set +x
-                unset BASH_ENV
-                echo "[collective-diagnostics] workload failed: exit=${status}"
-                timeout 15 ps -eo pid,ppid,stat,etime,comm
-                for log in /tmp/ray/session_latest/logs/raylet.err /tmp/ray/session_latest/logs/raylet.out /tmp/ray/session_latest/logs/worker-*.err /tmp/ray/session_latest/logs/worker-*.out /tmp/ray/session_latest/logs/python-core-worker-*.log; do
-                  if [[ -f "$log" && -s "$log" ]]; then
-                    echo "[collective-diagnostics] ${log}: first 60 lines"
-                    head -n 60 "$log"
-                    echo "[collective-diagnostics] ${log}: last 200 lines"
-                    tail -n 200 "$log"
-                  fi
-                done
-              fi
-              exit "$status"
-            }
-            trap sail_collective_diagnostics EXIT
-          fi
-          COLLECTIVE_ENV
-          bash -n "${GITHUB_WORKSPACE}/.sail-job-env.sh"
+          ASYS_EXECUTABLE = shutil.which("asys")
+          ROOT = Path("/tmp/verl-sail-asys")
+          TRACE_MAP = {"cuda": "hggc", "nvtx": "hgtx", "cublas": "acblas", "cudnn": "acdnn"}
+          ALIASES = {"t": "trace", "o": "output"}
+          OPTIONS = {
+              "trace", "output", "cuda-memory-usage", "cuda-graph-trace",
+              "capture-range", "capture-range-end", "kill", "stop-on-exit",
+          }
 
+
+          def translate(argv):
+              if not argv or argv[0] != "profile":
+                  raise ValueError("Only the CI's nsys profile invocation is supported")
+              options = {}
+              index = 1
+              while index < len(argv):
+                  token = argv[index]
+                  if token == "--":
+                      index += 1
+                      break
+                  if not token.startswith("-"):
+                      break
+                  name, separator, value = token.lstrip("-").partition("=")
+                  name = ALIASES.get(name, name)
+                  if name not in OPTIONS:
+                      raise ValueError(f"Unsupported nsys option: {token}")
+                  if not separator:
+                      index += 1
+                      if index >= len(argv) or argv[index].startswith("-"):
+                          raise ValueError(f"Missing value for nsys option: {token}")
+                      value = argv[index]
+                  if not value or name in options:
+                      raise ValueError(f"Empty or duplicate nsys option: {name}")
+                  options[name] = value
+                  index += 1
+              application = argv[index:]
+              if not application:
+                  raise ValueError("Missing profiled application")
+              traces = []
+              for trace in options.get("trace", "cuda,nvtx,cublas").split(","):
+                  trace = trace.strip()
+                  if trace == "ucx":
+                      print("[warn] asys CI adaptation: UCX tracing is unavailable; omitting ucx", file=sys.stderr)
+                  elif trace in TRACE_MAP:
+                      if TRACE_MAP[trace] not in traces:
+                          traces.append(TRACE_MAP[trace])
+                  else:
+                      raise ValueError(f"Unsupported nsys trace: {trace}")
+              if not traces:
+                  raise ValueError("No supported trace remains")
+              command = ["profile", "--trace", ",".join(traces)]
+              if "cuda-memory-usage" in options:
+                  value = options["cuda-memory-usage"]
+                  if value not in ("true", "false"):
+                      raise ValueError("cuda-memory-usage must be true or false")
+                  command += ["--hggc-memory-usage", "device" if value == "true" else "none"]
+              if "cuda-graph-trace" in options:
+                  if options["cuda-graph-trace"] != "graph":
+                      raise ValueError("Only the CI's graph tracing mode can be adapted")
+                  command += ["--hggc-graph-trace", "graph"]
+              capture = options.get("capture-range", "none")
+              if capture not in ("none", "cudaProfilerApi"):
+                  raise ValueError(f"Unsupported capture range: {capture}")
+              if "capture-range" in options:
+                  command += ["--capture-range", "hggcProfilerApi" if capture == "cudaProfilerApi" else "none"]
+              if "capture-range-end" in options:
+                  value = options["capture-range-end"]
+                  if not re.fullmatch(r"repeat-shutdown:[1-9][0-9]*", value):
+                      raise ValueError(f"Unsupported capture-range-end: {value}")
+                  command += ["--capture-range-end", value]
+              if options.get("kill", "none") != "none":
+                  raise ValueError("The CI collector must not kill the training process")
+              if options.get("stop-on-exit", "true") != "true":
+                  raise ValueError("stop-on-exit=false has no supported CI mapping")
+              command += ["--kill", "none", "--wait", "primary"]
+              output = options.get("output", "worker_process_%p")
+              # Ray's real startup probe keeps its name; no fake report is created.
+              if Path(output).name == "empty":
+                  # Ray repeats its startup probe; only probe reports may be overwritten.
+                  command += ["--force-overwrite", "true"]
+              else:
+                  output += ".worker" if capture == "cudaProfilerApi" else ".controller"
+              command += ["--output", output]
+              return command + application
+
+
+          def register_session():
+              pid = os.getpid()
+              token = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+              session = f"sail-ci-{pid}-{token}"
+              (ROOT / f"session-{pid}-{token}.json").write_text(json.dumps({
+                  "pid": pid, "token": token, "session": session,
+              }))
+              return session
+
+          def run_collector(command, session):
+              pid, token = session.rsplit("-", 2)[1:]
+              log = ROOT / f"session-{pid}-{token}.collector.log"
+              # Ray registers workers by worker ID, not the launcher PID. Keep the
+              # collector in its original process group and observe its actual exit.
+              with log.open("wb") as output, log.open("rb") as reader:
+                  process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+                  previous = {}
+
+                  def forward(number, frame):
+                      try:
+                          process.send_signal(number)
+                      except ProcessLookupError:
+                          pass
+
+                  for number in (signal.SIGTERM, signal.SIGINT):
+                      previous[number] = signal.signal(number, forward)
+                  try:
+                      while True:
+                          chunk = reader.read(65536)
+                          if chunk:
+                              sys.stderr.buffer.write(chunk)
+                              sys.stderr.buffer.flush()
+                          status = process.poll()
+                          if status is not None:
+                              break
+                          time.sleep(0.05)
+                      status = process.wait()
+                      sys.stderr.buffer.write(reader.read())
+                      sys.stderr.buffer.flush()
+                  finally:
+                      for number, handler in previous.items():
+                          signal.signal(number, handler)
+              evidence = {"session": session, "collector_pid": process.pid,
+                          "returncode": status, "signal": -status if status < 0 else None}
+              log.with_suffix(".exit.json").write_text(json.dumps(evidence))
+              print(f"[asys-collector-exit] {json.dumps(evidence)}", file=sys.stderr, flush=True)
+              # Preserve both nonzero exit codes and the original terminating signal.
+              if status < 0:
+                  number = -status
+                  if number not in (signal.SIGKILL, signal.SIGSTOP):
+                      signal.signal(number, signal.SIG_DFL)
+                  os.kill(os.getpid(), number)
+              raise SystemExit(status if status >= 0 else 128 - status)
+
+
+          def main(argv):
+              if argv in (["--version"], ["-v"]):
+                  command = [ASYS_EXECUTABLE, "--version"]
+              else:
+                  command = [ASYS_EXECUTABLE] + translate(argv)
+              if "--output" in command:
+                  output_index = command.index("--output") + 1
+                  output = command[output_index]
+                  # Ray children inherit the controller options. Start them directly,
+                  # keeping the worker collector and Ray's "empty" probe intact.
+                  if output.endswith(".controller"):
+                      application = command[output_index + 1:]
+                      return os.execvp(application[0], application)
+                  collector_options = ["--session-new", register_session()]
+                  if Path(output).name != "empty":
+                      # Reserve a distinct report name before Asight resolves the target PID.
+                      command[output_index] = f"{output}.{collector_options[1]}"
+                      # Ray already launches one profiler per worker. Node-wide Ray mode
+                      # acquires a shared daemon PID lock and rejects concurrent collectors.
+                      collector_options += ["--multi-node-mode", "none"]
+                  command[2:2] = collector_options
+                  # Include collector startup errors even before a Ray worker registers.
+                  os.dup2(2, 1)
+              if "--output" in command and Path(output).name != "empty":
+                  run_collector(command, collector_options[1])
+                  return
+              os.execv(ASYS_EXECUTABLE, command)
+
+          def owned_sessions(executable, session):
+              result = subprocess.run([executable, "sessions", "list"], capture_output=True, text=True, timeout=20)
+              result.check_returncode()
+              # Match the exact owned name and its observed sampling child, not a prefix.
+              names = set(re.findall(r"sail-ci-[0-9]+-[0-9]+(?:#[A-Za-z0-9_.-]+)?", result.stdout))
+              owned = sorted(names.intersection({session, session + "#sample"}))
+              return owned
+
+          def finalize_owned(executable, session):
+              names = owned_sessions(executable, session)
+              for name in names:
+                  # shutdown can discard a live trace: require a successful save first.
+                  for operation in ("stop", "shutdown"):
+                      result = subprocess.run([executable, operation, "--session", name], timeout=20)
+                      print(f"[asys-lifecycle] {name} {operation} exit={result.returncode}", flush=True)
+                      if result.returncode:
+                          return False
+              return not owned_sessions(executable, session)
+
+
+          def reap():
+              root = ROOT
+              lock = (root / "lifecycle.lock").open("w")
+              try:
+                  fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+              except BlockingIOError:
+                  raise SystemExit(0)
+              deadline = time.monotonic() + 7500
+              exited = {}
+              attempts = {}
+              while time.monotonic() < deadline:
+                  for record in root.glob("session-*.json"):
+                      if record.name.endswith(".collector.exit.json"):
+                          continue
+                      try:
+                          closed = record.with_suffix(".closed")
+                          if closed.exists():
+                              continue
+                          data = json.loads(record.read_text())
+                          pid, token = data["pid"], data["token"]
+                          if type(pid) is not int or pid <= 0 or not isinstance(token, str) or not token.isdigit():
+                              raise ValueError("Invalid collector process identity")
+                          if data["session"] != f"sail-ci-{pid}-{token}" or record.name != f"session-{pid}-{token}.json":
+                              raise ValueError("Unexpected session ownership record")
+                          try:
+                              fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                              if fields[19] == token and fields[0] != "Z":
+                                  exited.pop(record, None)
+                                  continue
+                          except FileNotFoundError:
+                              pass
+                          # Wait after observing exit, not after launch, for report finalization.
+                          now = time.monotonic()
+                          if now - exited.setdefault(record, now) < 60:
+                              continue
+                          if now - attempts.get(record, 0) < 60:
+                              continue
+                          attempts[record] = now
+                          print(f"[asys-lifecycle] finalizing exited collector: {data['session']}", flush=True)
+                          # The parent may be gone while its #sample tracing session remains.
+                          if finalize_owned(ASYS_EXECUTABLE, data["session"]):
+                              closed.touch()
+                      except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
+                          print(f"[asys-lifecycle] {error}", flush=True)
+                  time.sleep(5)
+
+
+          def has_kernels(stream):
+              for row in csv.DictReader(stream):
+                  name = next((value for key, value in row.items() if key and key.strip() == "Name"), "")
+                  durations = [value for key, value in row.items() if key and key.strip().startswith("Total Time")]
+                  try:
+                      if name and name.strip() and any(float(value) > 0 for value in durations):
+                          return True
+                  except (TypeError, ValueError):
+                      continue
+              return False
+
+
+          def fresh_reports(roots, started):
+              reports = set()
+              for root in roots:
+                  if not root.is_dir():
+                      continue
+                  for report in root.rglob("*worker_process_*.worker*.asysrep"):
+                      try:
+                          info = report.stat()
+                          if report.is_file() and info.st_size > 0 and info.st_mtime_ns >= started:
+                              reports.add(report)
+                      except FileNotFoundError:
+                          # A worker may be relocating its report while the test polls.
+                          continue
+              return sorted(reports)
+
+
+          def validate_report(report):
+              with tempfile.TemporaryDirectory(prefix="asys-stats-") as directory:
+                  result = subprocess.run([
+                      shutil.which("asys"), "stats", "--report", "hggc_ppu_kern_sum",
+                      "--format", "csv", "--output", str(Path(directory) / "kernels"),
+                      str(report.resolve()),
+                  ], timeout=120)
+                  if result.returncode != 0:
+                      print(f"[warn] unable to validate kernel summary: {report}")
+                      return False
+                  for summary in Path(directory).glob("kernels*.csv"):
+                      with summary.open(newline="", encoding="utf-8-sig") as stream:
+                          if has_kernels(stream):
+                              return True
+              return False
+
+
+          def check_report():
+              nsight = Path("/tmp/ray/session_latest/logs/nsight")
+              started = (ROOT / "profile-start").stat().st_mtime_ns
+              # The profiler may relocate reports to its configured default save_path.
+              roots = (nsight, Path("outputs/profile"), Path.home() / "profiling")
+              deadline = time.monotonic() + 60
+              checked = set()
+              valid = None
+              while time.monotonic() < deadline:
+                  for report in fresh_reports(roots, started):
+                      try:
+                          info = report.stat()
+                          signature = (report, info.st_size, info.st_mtime_ns)
+                          if signature in checked:
+                              continue
+                          checked.add(signature)
+                          if validate_report(report):
+                              valid = report
+                              break
+                      except FileNotFoundError:
+                          continue
+                  if valid:
+                      break
+                  time.sleep(2)
+              if not valid:
+                  raise SystemExit("[ERROR] no fresh asys worker kernel data; probe/controller files do not count")
+              nsight.mkdir(parents=True, exist_ok=True)
+              # Copy a real relocated report back for the original directory assertion.
+              destination = nsight / valid.name
+              if valid.resolve() != destination.resolve():
+                  shutil.copy2(valid, destination)
+              print(f"[asys] validated worker report: {destination}")
+
+
+          if __name__ == "__main__":
+              if not ASYS_EXECUTABLE:
+                  raise SystemExit("asys executable is missing")
+              if sys.argv[1:] == ["--reap"]:
+                  reap()
+              elif sys.argv[1:] == ["--check-report"]:
+                  check_report()
+              else:
+                  main(sys.argv[1:])
+          PY_ASYS
+          cat > .sail-job-env.sh <<'ASYS_ENV'
+          if [[ -d /workspace/source ]]; then
+            export PROFILE_ENABLE=True PROFILE_STEPS='[1]'
+            export RAY_DEDUP_LOGS=0
+            # The training PG needs 24 CPUs after 9 CPUs are already reserved/used.
+            # Leave room for rollout/reward actors while bounding idle profiled workers.
+            export RAY_OVERRIDE_RESOURCES='{"CPU":64}' RAY_num_workers_soft_limit=8
+            # Start workers on demand; never cap the actors required by the tests.
+            export RAY_enable_worker_prestart=0 RAY_prestart_worker_first_driver=0
+            if [[ -n "${ASIGHT_HOME:-}" && -f "${ASIGHT_HOME}/envsetup.sh" ]]; then
+              source "${ASIGHT_HOME}/envsetup.sh"
+            elif [[ -n "${PPU_SDK_HOME:-}" && -f "${PPU_SDK_HOME}/asight/envsetup.sh" ]]; then
+              source "${PPU_SDK_HOME}/asight/envsetup.sh"
+            fi
+            export PATH="/tmp/verl-sail-asys:${PATH}"
+            if [[ ! -x /tmp/verl-sail-asys/nsys ]]; then
+              command -v asys >/dev/null || { echo "asys executable is missing" >&2; exit 1; }
+              mkdir -p /tmp/verl-sail-asys
+              install -m 755 /workspace/source/.sail-asight/adapter.py /tmp/verl-sail-asys/nsys || exit 1
+              /tmp/verl-sail-asys/nsys --reap >> /tmp/verl-sail-asys/lifecycle.log 2>&1 </dev/null &
+            fi
+          fi
+          ASYS_ENV
+          bash -n .sail-job-env.sh
       - name: Run upstream test job on Zhenwu-M890
         id: workload
         uses: flytiger-eco/shared-workflows/cluster-task@main
@@ -1329,7 +854,7 @@ jobs:
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
-          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_IMAGE_BACKEND=${{ inputs.backend }},SAIL_WORKFLOW=${{ inputs.workflow }},SAIL_JOB=${{ inputs.job }}
+          extra_env: NAS_MODELS_ROOT=${{ secrets.PPU_NAS_MODELS_ROOT }},SAIL_IMAGE_BACKEND=${{ inputs.backend }},SAIL_WORKFLOW=${{ inputs.workflow }},SAIL_JOB=${{ inputs.job }},SAIL_DIAGNOSTICS=${{ inputs.diagnostics }}
           setup_command: |
             set -eo pipefail
             cd /workspace/source
@@ -1343,6 +868,9 @@ jobs:
                 export PIP_CONSTRAINT="$PWD/.sail-pytest-constraints.txt"
                 printf '%s\n' 'pytest==7.2.0' 'pytest-asyncio==0.21.2' 'pytest-rerunfailures==12.0' > "$PIP_CONSTRAINT"
                 ;;
+              e2e_ppo_trainer_megatron_sglang.yml|e2e_ppo_trainer_megatron_sglang_2.yml)
+                export NUM_GPUS=8
+                ;;
               e2e_v1_separate_async_opd.yml)
                 export TORCHINDUCTOR_COMPILE_THREADS=1
                 ;;
@@ -1354,10 +882,13 @@ jobs:
           command: |
             set -eo pipefail
             cd /workspace/source
-            # Keep Qwen3.5 setup and training inside the evidence collector.
             launcher=()
             if [[ "$SAIL_WORKFLOW" == e2e_ppo_trainer_megatron_vllm_2.yml && "$SAIL_JOB" == e2e_ppo_trainer_fsdp-qwen3_5-2b ]]; then
-              launcher=(python3 -u .sail-collective-evidence.py --)
+              # Keep the runtime setting independent of diagnostic tracing.
+              export CUDA_DEVICE_MAX_CONNECTIONS=1
+              if [[ "$SAIL_DIAGNOSTICS" == true ]]; then
+                launcher=(python3 -u .sail-collective-evidence.py --)
+              fi
             fi
             "${launcher[@]}" bash --noprofile --norc -eo pipefail <<'SAIL_RUN'
             python3 -m pip install -r requirements-test.txt 'PyYAML==6.0.3'
@@ -1394,6 +925,10 @@ jobs:
                     "e2e_ppo_trainer_megatron-deepseek": ("deepseek-ai/deepseek-coder-1.3b-instruct", RM),
                     "e2e_ppo_trainer_megatron-qwen3": ("Qwen/Qwen3-0.6B", RM),
                 },
+                "e2e_ppo_trainer_megatron_sglang_2.yml": {
+                    "e2e_ppo_trainer_fsdp_sglang": (QWEN_BASE,),
+                    "e2e_ppo_trainer_fsdp-qwen3_5-2b": ("Qwen/Qwen3.5-2B",),
+                },
                 "e2e_ppo_trainer_megatron_vllm_2.yml": {
                     "e2e_ppo_trainer_megatron-moe-expert-parallel": ("Qwen/Qwen3-30B-A3B-Instruct-2507", RM),
                     "e2e_ppo_trainer_fsdp_vllm": (QWEN_BASE,),
@@ -1427,6 +962,7 @@ jobs:
                     "sgl_checkpoint_engine": ("Qwen/Qwen3-VL-2B-Instruct",),
                 },
             }
+            JOB_MODELS["e2e_ppo_trainer_megatron_sglang.yml"] = JOB_MODELS["e2e_ppo_trainer_megatron_vllm.yml"]
             PREPROCESS_OUTPUTS = {
                 "gsm8k": "gsm8k",
                 "gsm8k_multiturn_sft": "gsm8k_sft",
@@ -1575,8 +1111,10 @@ jobs:
                     command = (
                         'overlay=$(mktemp -d "${RUNNER_TEMP}/transformers-4.54.1-XXXXXX")\n'
                         'python3 -m pip install --no-deps --target "$overlay" '
-                        "transformers==4.54.1 tokenizers==0.21.4 huggingface-hub==0.36.2\n"
-                        'export PYTHONPATH="$overlay${PYTHONPATH:+:${PYTHONPATH}}"\n' + command
+                        "transformers==4.54.1 tokenizers==0.21.4 huggingface-hub==0.36.2 kernels==0.10.0\n"
+                        'export PYTHONPATH="$overlay${PYTHONPATH:+:${PYTHONPATH}}"\n'
+                        'python3 -c "import importlib.metadata as m; assert m.version(\'transformers\') == \'4.54.1\'; assert m.version(\'huggingface-hub\') == \'0.36.2\'; assert m.version(\'kernels\') == \'0.10.0\'; from kernels import get_kernel; from transformers.modeling_utils import PreTrainedModel"\n'
+                        + command
                     )
                 if "$UV_RUN" in command or "${UV_RUN}" in command or "--with " in command:
                     raise ValueError("Unsupported uv execution syntax; update the Sail infrastructure adapter")
@@ -1594,6 +1132,9 @@ jobs:
                         lines.append(line)
                         for split in ("train", "test"):
                             lines.append(f'test -s "{home}/data/{output}/{split}.parquet"')
+                    elif "PROFILE_ENABLE=True ENGINE=sglang" in line:
+                        # Validate this invocation before the upstream directory assertion.
+                        lines.extend(["touch /tmp/verl-sail-asys/profile-start", line, "/tmp/verl-sail-asys/nsys --check-report"])
                     elif re.search(r"\bhf download ", line):
                         match = re.search(r"hf download (\S+) --local-dir (\S+)", line)
                         if not match:
@@ -1625,8 +1166,8 @@ jobs:
                         ]
                         if command.splitlines() != expected:
                             raise ValueError("New upstream install step requires explicit Sail adaptation")
-                        # The Sail image already includes veomni and its compatible transformers.
-                        command = "python3 -c \"import importlib.metadata as m; assert m.version('veomni') == '0.1.11'\"\n"
+                        # The VeOmni overlay already validates both versions and the mask API.
+                        continue
                     steps.append((step.get("name", "Upstream test step"), adapt_command(command)))
                 return steps
 
@@ -1654,7 +1195,10 @@ jobs:
                 args = parser.parse_args()
                 root = Path.cwd()
                 job = load_job(root, args.workflow, args.job)
-                backend = "sglang" if args.workflow in ("sgl.yml", "reward_model_sglang.yml") else "vllm"
+                backend = "sglang" if args.workflow in (
+                    "sgl.yml", "reward_model_sglang.yml",
+                    "e2e_ppo_trainer_megatron_sglang.yml", "e2e_ppo_trainer_megatron_sglang_2.yml",
+                ) else "vllm"
                 if os.environ.get("SAIL_IMAGE_BACKEND") != backend:
                     raise ValueError(f"This job requires the Sail {backend} image")
                 steps = planned_steps(job)
@@ -1683,7 +1227,7 @@ jobs:
             SAIL_RUN
 
       - name: Locate persistent evidence after Pod cleanup
-        if: always() && inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b' && steps.workload.outputs.job_name != ''
+        if: always() && inputs.diagnostics && inputs.workflow == 'e2e_ppo_trainer_megatron_vllm_2.yml' && inputs.job == 'e2e_ppo_trainer_fsdp-qwen3_5-2b' && steps.workload.outputs.job_name != ''
         id: evidence
         shell: bash
         run: |
@@ -1703,11 +1247,192 @@ jobs:
                   with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
                       output.write(f"### Qwen3.5 collective evidence\nRun {os.environ['GITHUB_RUN_ID']}, attempt {os.environ['GITHUB_RUN_ATTEMPT']}\n\n```json\n{json.dumps(summary, indent=2)}\n```\n")
           LOCATE
-      - name: Upload complete Qwen3.5 failure evidence
-        if: always() && steps.evidence.outputs.path != ''
+      - name: Upload requested Qwen3.5 diagnostics
+        if: always() && inputs.diagnostics && steps.evidence.outputs.path != ''
         uses: actions/upload-artifact@v4
         with:
           name: fsdp-qwen3_5-2b-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.evidence.outputs.path }}
           if-no-files-found: error
           retention-days: 7
+
+  asight-self-test:
+    if: github.event_name == 'workflow_dispatch' && !inputs.workflow && github.repository_owner == 'flytiger-eco'
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    steps:
+      - name: Prepare the same adapter used for training
+        shell: bash
+        run: *stage-asight
+      - name: Test translation, exit propagation, cleanup and worker reports
+        shell: bash
+        run: |
+          cd .sail-asight
+          python3 - <<'TEST'
+          import json
+          import signal
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          import adapter
+          from adapter import finalize_owned, fresh_reports, has_kernels, main, translate
+
+          adapter.ASYS_EXECUTABLE = ASYS_EXECUTABLE = "asys"
+
+
+          def self_test():
+              from unittest.mock import patch
+
+              translated = translate([
+                  "profile", "--trace=cuda,nvtx,cublas", "--cuda-memory-usage=true",
+                  "--cuda-graph-trace=graph", "--capture-range=cudaProfilerApi", "--capture-range-end=repeat-shutdown:6",
+                  "--kill=none", "-o", "worker_process_%p", "python", "-m", "trainer",
+              ])
+              assert translated == [
+                  "profile", "--trace", "hggc,hgtx,acblas", "--hggc-memory-usage", "device",
+                  "--hggc-graph-trace", "graph", "--capture-range", "hggcProfilerApi", "--capture-range-end", "repeat-shutdown:6",
+                  "--kill", "none", "--wait", "primary", "--output", "worker_process_%p.worker",
+                  "python", "-m", "trainer",
+              ]
+              disabled_memory = translate(["profile", "--cuda-memory-usage=false", "python"])
+              assert disabled_memory[disabled_memory.index("--hggc-memory-usage") + 1] == "none"
+              probe = translate(["profile", "-t", "cuda,nvtx", "-o", "/tmp/empty", "python", "-c", '""'])
+              assert probe[-5:] == ["--output", "/tmp/empty", "python", "-c", '""']
+              assert probe[probe.index("--force-overwrite") + 1] == "true"
+              assert "--force-overwrite" not in translated
+              for invalid in (
+                  [], ["stats"], ["profile"], ["profile", "--unknown=true", "python"],
+                  ["profile", "-o"], ["profile", "-t", "cuda", "--trace=nvtx", "python"],
+                  ["profile", "--capture-range-end=None", "python"],
+                  ["profile", "--capture-range-end=repeat-shutdown:0", "python"],
+                  ["profile", "--kill=9", "python"], ["profile", "--stop-on-exit=false", "python"],
+                  ["profile", "--cuda-memory-usage=yes", "python"],
+                  ["profile", "--cuda-graph-trace=node", "python"],
+              ):
+                  try:
+                      translate(invalid)
+                  except ValueError:
+                      pass
+                  else:
+                      raise AssertionError(f"Invalid invocation accepted: {invalid}")
+              with patch("os.execv") as execute, patch("os.dup2") as redirect, patch("adapter.register_session", return_value="sail-self-test"), patch("adapter.run_collector") as collector:
+                  main(["--version"])
+                  execute.assert_called_once_with(ASYS_EXECUTABLE, [ASYS_EXECUTABLE, "--version"])
+                  execute.reset_mock()
+                  main(["profile", "--capture-range=cudaProfilerApi", "python"])
+                  execute.assert_not_called()
+                  assert collector.call_args.args[0][0] == ASYS_EXECUTABLE
+                  assert collector.call_args.args[0][-1] == "python"
+                  assert collector.call_args.args[0][2:6] == ["--session-new", "sail-self-test", "--multi-node-mode", "none"]
+                  assert collector.call_args.args[1] == "sail-self-test"
+                  redirect.assert_called_once_with(2, 1)
+                  redirect.reset_mock()
+                  execute.reset_mock()
+                  main(["profile", "-o", "/tmp/empty", "python", "-c", '""'])
+                  redirect.assert_called_once_with(2, 1)
+                  assert execute.call_args.args[1][-3:] == ["python", "-c", '""']
+                  assert "--multi-node-mode" not in execute.call_args.args[1]
+              application = ["python", "/ray/default_worker.py", "--name=example with spaces"]
+              with patch("os.execvp") as direct, patch("adapter.register_session") as register:
+                  main(["profile", "--trace=cuda,nvtx", "-o", "worker_process_%p", *application])
+                  direct.assert_called_once_with("python", application)
+                  register.assert_not_called()
+              with patch("os.dup2"), patch("adapter.register_session", side_effect=["sail-test-1", "sail-test-2"]), patch("adapter.run_collector") as collector:
+                  for _ in range(2):
+                      main(["profile", "--capture-range=cudaProfilerApi", "-o", "worker_process_%p", *application])
+                  reports = [call.args[0][call.args[0].index("--output") + 1] for call in collector.call_args_list]
+                  assert reports == ["worker_process_%p.worker.sail-test-1", "worker_process_%p.worker.sail-test-2"], reports
+                  assert all("--force-overwrite" not in call.args[0] for call in collector.call_args_list)
+              collector_self_test()
+              print("[asys] CI translation and collector exit self-test passed")
+
+
+          def collector_self_test():
+              import tempfile
+
+              # Exercise real exits without requiring Asight or leaving report files.
+              with tempfile.TemporaryDirectory(prefix="sail-collector-test-") as directory:
+                  prefix = f"import sys, adapter; adapter.ROOT = adapter.Path({directory!r})"
+                  cases = (
+                      ("print('collector-test', flush=True)", 0),
+                      ("import sys; print('collector-test', flush=True); sys.exit(7)", 7),
+                      ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", -signal.SIGTERM),
+                      ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'])", 0),
+                      ("import os, signal, time; time.sleep(0.1); os.kill(os.getppid(), signal.SIGTERM); time.sleep(2)", -signal.SIGTERM),
+                  )
+                  for index, (application, expected) in enumerate(cases):
+                      session = f"sail-ci-1-{index}"
+                      script = prefix + f"\nadapter.run_collector([sys.executable, '-c', {application!r}], {session!r})\n"
+                      result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=5)
+                      assert result.returncode == expected, (index, result.returncode, result.stderr)
+                      evidence = json.loads((Path(directory) / f"session-1-{index}.collector.exit.json").read_text())
+                      assert evidence["returncode"] == expected, evidence
+                      assert evidence["signal"] == (-expected if expected < 0 else None), evidence
+                      assert b"[asys-collector-exit]" in result.stderr
+                      if index < 2:
+                          assert b"collector-test" in result.stderr
+                          assert b"collector-test" in (Path(directory) / f"session-1-{index}.collector.log").read_bytes()
+
+
+          def test_sessions():
+              from unittest.mock import patch
+              from subprocess import CompletedProcess
+              session = "sail-ci-1-2"
+              listed = CompletedProcess([], 0, f"{session}#sample\n{session}0\nsail-ci-3-4#sample\n")
+              empty = CompletedProcess([], 0, "")
+              ok = CompletedProcess([], 0)
+              failed = CompletedProcess([], 7)
+              with patch("subprocess.run", side_effect=[listed, ok, ok, empty]) as run:
+                  assert finalize_owned("asys", session)
+                  assert run.call_args_list[1].args[0] == ["asys", "stop", "--session", session + "#sample"]
+                  assert run.call_args_list[2].args[0] == ["asys", "shutdown", "--session", session + "#sample"]
+              with patch("subprocess.run", side_effect=[listed, failed]) as run:
+                  assert not finalize_owned("asys", session)
+                  assert run.call_count == 2
+              with patch("subprocess.run", side_effect=[listed, ok, failed]):
+                  assert not finalize_owned("asys", session)
+              with patch("subprocess.run", return_value=CompletedProcess([], 7, "")):
+                  try:
+                      finalize_owned("asys", session)
+                  except subprocess.CalledProcessError:
+                      pass
+                  else:
+                      raise AssertionError("Failed session inventory was accepted")
+              print("[asys-lifecycle] ownership and save-before-shutdown self-test passed")
+
+
+          def test_reports():
+              import io
+              from types import SimpleNamespace
+              from unittest.mock import MagicMock
+
+              for data, expected in (
+                  ("Name,Total Time (ns)\nkernel,10\n", True),
+                  ("Name,Total Time (ns)\n", False),
+                  ("Name,Total Time (ns)\nkernel,0\n", False),
+                  ("Name,Total Time (ns)\n,10\n", False),
+                  ("Name,Total Time (ns)\nkernel,invalid\n", False),
+                  ("Name,Total Time (ns)\ncontroller,\n", False),
+              ):
+                  assert has_kernels(io.StringIO(data)) is expected
+              root = MagicMock()
+              report = MagicMock()
+              root.rglob.return_value = [report]
+              report.stat.return_value = SimpleNamespace(st_size=1, st_mtime_ns=10)
+              assert fresh_reports([root], 10) == [report]
+              root.rglob.assert_called_with("*worker_process_*.worker*.asysrep")
+              assert fresh_reports([root], 11) == []
+              report.stat.return_value.st_size = 0
+              assert fresh_reports([root], 10) == []
+              report.stat.side_effect = FileNotFoundError
+              assert fresh_reports([root], 10) == []
+              print("[asys] worker report guard self-test passed")
+
+
+          self_test()
+          test_sessions()
+          test_reports()
+          TEST

@@ -41,31 +41,25 @@ env:
   # Use the Zhenwu-M890 pool; the Zhenwu-810E pool has a confirmed Flannel sandbox failure.
   # Keep the published vLLM image, four-card allocation and complete CPU test scope.
   NODE_SELECTOR: "board-type=ZW-M890P"
-  # This workflow always tests the SAIL vLLM image (CPU cases are
-  # backend-agnostic; vllm is the canonical SAIL test image).
-  IMAGE_BACKEND: vllm
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+
   cpu_unit_tests:
+    needs: resolve-image
     name: cpu-unit-tests-sail (Zhenwu-M890 4 cards)
-    # Security gate (mirrors upstream verl's repository_owner guard): only run
-    # on the owning org's infrastructure, and never execute untrusted fork-PR
-    # code on the internal PPU cluster. Same-repo PRs, branch pushes, and manual
-    # dispatch are trusted; fork PRs are skipped here.
-    if: >-
-      github.repository_owner == 'flytiger-eco' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
-    # 420 minutes for image resolution, 60 for the cluster task, and 30 for setup/cleanup.
-    timeout-minutes: 510
-
+    timeout-minutes: 90
     steps:
       - name: Checkout verl-for-sail
         id: checkout
@@ -84,271 +78,14 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Check sail Dockerfile presence
-        id: has_dockerfile
-        run: |
-          DOCKERFILE="docker/sail/Dockerfile.sail_091.${IMAGE_BACKEND}"
-          if test -f "${DOCKERFILE}"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "CPU SAIL tests skipped: ${DOCKERFILE} is absent; no tests were run." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Resolve published test image
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
-        id: image
-        timeout-minutes: 420
-        uses: actions/github-script@v7
-        env:
-          # the runner's custom container does not mount the workflow event
-          # file (GITHUB_EVENT_PATH is absent), so context.payload is
-          # unavailable; pass the event context through step env, which is
-          # evaluated on the runner side before the container starts
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO: ${{ github.repository }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_SHA: ${{ github.sha }}
-          REF_NAME: ${{ github.ref_name }}
-          IMAGE_BACKEND: ${{ env.IMAGE_BACKEND }}
-        with:
-          script: |
-            const fs = require('node:fs');
-            const os = require('node:os');
-            const path = require('node:path');
-            const { execFileSync } = require('node:child_process');
-            const eventName = process.env.EVENT_NAME;
-            const eventSha = process.env.EVENT_SHA;
-            const refName = process.env.REF_NAME;
-            const headSha = process.env.PR_HEAD_SHA;
-            const headRef = process.env.PR_HEAD_REF;
-            const prNum = process.env.PR_NUMBER;
-            const headRepo = process.env.PR_HEAD_REPO;
-            const baseRepo = process.env.BASE_REPO;
-            const baseRef = process.env.BASE_REF;
-            const isPR = eventName === 'pull_request' && !!headSha && !!prNum;
-            const isFork = isPR && headRepo !== baseRepo;
-            const reusePublished = (isPR ? baseRef : refName) === 'v091-ci-test';
-            const matchesPR = r =>
-              r.event === 'pull_request' && r.head_repository?.full_name === baseRepo &&
-              (r.pull_requests || []).some(p => p.number === Number(prNum));
-            const backend = process.env.IMAGE_BACKEND || 'vllm';
-            const publicationName = `verl-sail-${backend}-image-publication`;
-            const workflow = { ...context.repo, workflow_id: `docker-build-sail-${backend}.yml`, per_page: 100 };
-
-            async function publishedImage(run) {
-              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
-                ...context.repo, run_id: run.id, per_page: 100,
-              });
-              const artifact = artifacts.find(a =>
-                a.name === `${publicationName}-${run.run_attempt}` && !a.expired);
-              if (!artifact) return null;
-              const { data } = await github.rest.actions.downloadArtifact({
-                ...context.repo, artifact_id: artifact.id, archive_format: 'zip',
-              });
-              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppu-image-'));
-              let publication;
-              try {
-                const archive = path.join(dir, 'publication.zip');
-                fs.writeFileSync(archive, Buffer.from(data));
-                publication = JSON.parse(execFileSync('unzip', [
-                  '-p', archive, `${publicationName}.json`,
-                ], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
-              } finally {
-                fs.rmSync(dir, { recursive: true, force: true });
-              }
-              if (publication.published !== true) return null;
-              if (typeof publication.image !== 'string' ||
-                  !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
-                throw new Error(`invalid published image reference in build ${run.id}`);
-              }
-              return publication.image;
-            }
-
-            const testSha = isPR ? headSha : eventSha;
-            if (!testSha) {
-              core.setFailed('missing commit context; cannot select a published image');
-              return;
-            }
-            let build = null;
-            // Fork builds cannot publish, so waiting for them cannot provide a test image.
-            if (reusePublished) core.info('reusing an existing publication from v091-ci-test');
-            for (let i = 0; !reusePublished && !isFork && i < 20 && !build; i++) {
-              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-                ...workflow, head_sha: testSha, event: eventName,
-              });
-              build = runs.find(r => r.head_repository?.full_name === baseRepo &&
-                (isPR ? matchesPR(r) : r.head_branch === refName)) || null;
-              if (!build) {
-                core.info(`waiting for the image build to register (attempt ${i + 1}/20)`);
-                await new Promise(r => setTimeout(r, 30000));
-              }
-            }
-            if (build) {
-              // Allow the 360-minute build plus 30 minutes of queueing.
-              const deadline = Date.now() + 390 * 60000;
-              while (build.status !== 'completed' && Date.now() < deadline) {
-                core.info(`waiting for the image build (status ${build.status})`);
-                await new Promise(r => setTimeout(r, Math.min(60000, deadline - Date.now())));
-                const { data: run } = await github.rest.actions.getWorkflowRun({
-                  ...context.repo, run_id: build.id,
-                });
-                build = run;
-              }
-              if (build.status !== 'completed') {
-                core.setFailed('timed out waiting for the image build');
-                return;
-              }
-              if (build.conclusion !== 'success') {
-                core.setFailed(`image build ended ${build.conclusion}; UT cannot run`);
-                return;
-              }
-              const image = await publishedImage(build);
-              if (image) {
-                core.setOutput('image', image);
-                core.info(`image build published ${image}`);
-                return;
-              }
-              core.info('image build did not record a published image; checking earlier builds');
-            }
-
-            const scopes = [];
-            if (isPR && !isFork && !reusePublished) scopes.push({ branch: headRef, accepts: matchesPR });
-            scopes.push({
-              branch: isPR ? baseRef : refName,
-              accepts: r => ['push', 'workflow_dispatch'].includes(r.event) &&
-                r.head_repository?.full_name === baseRepo,
-            });
-            for (const { branch, accepts } of scopes) {
-              for await (const { data: runs } of github.paginate.iterator(
-                github.rest.actions.listWorkflowRuns, { ...workflow, branch, status: 'success' },
-              )) {
-                for (const run of runs) {
-                  if (!accepts(run) || run.id === build?.id) continue;
-                  if (reusePublished && run.head_sha === testSha) continue;
-                  const image = await publishedImage(run);
-                  if (!image) continue;
-                  core.setOutput('image', image);
-                  core.info(`using published image from build ${run.id}: ${image}`);
-                  return;
-                }
-              }
-            }
-            core.setFailed(`no compatible published image found; run Build veRL ${backend} Image with publishing enabled`);
-
-      - name: Capture scoped Pod startup evidence before cleanup
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
-        shell: bash
-        env:
-          PPU_RUNNER_NAME: ${{ runner.name }}
-          PPU_JOB_NAME: ${{ github.job }}
-        run: |
-          set -eo pipefail
-          cat > "${RUNNER_TEMP}/sail-pod-watch.py" <<'POD_WATCH'
-          import hashlib
-          import json
-          import os
-          import re
-          import shutil
-          import subprocess
-          import sys
-          import time
-          from pathlib import Path
-
-          def sanitize(value):
-              return re.sub(r"[^a-z0-9-]", "-", value.lower()).strip("-")
-
-          owner = sanitize(os.environ["GITHUB_REPOSITORY_OWNER"])[:20].rstrip("-")
-          job = os.environ["PPU_JOB_NAME"]
-          readable = sanitize(job)[:20].rstrip("-")
-          identity = f"{os.environ['PPU_RUNNER_NAME']}\n{job}\n\n"
-          digest = hashlib.md5(identity.encode(), usedforsecurity=False).hexdigest()[:6]
-          prefix = f"ppu-{owner}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{readable}"
-          resource = prefix[:45].rstrip("-") + "-" + digest
-          # Match cluster-task's cluster-provided client and authentication fallback.
-          kubectl = "/opt/bin/kubectl" if os.access("/opt/bin/kubectl", os.X_OK) else shutil.which("kubectl")
-          if not kubectl:
-              raise SystemExit("[pod-watch] no kubectl client is available")
-          namespace = os.environ["NAMESPACE"]
-          stop = Path(os.environ["RUNNER_TEMP"]) / "sail-pod-watch.stop"
-          print(f"[pod-watch] namespace={namespace} ppu-job={resource}", flush=True)
-
-          def query(arguments):
-              result = subprocess.run(
-                  # kubectl needs its default timeout for in-cluster authentication fallback.
-                  [kubectl, "-n", namespace] + arguments,
-                  capture_output=True, text=True, timeout=12,
-              )
-              if result.returncode:
-                  raise RuntimeError(result.stderr.strip())
-              return json.loads(result.stdout)
-
-          deadline = time.monotonic() + 3900
-          previous = {}
-          last_events = {}
-          while not stop.exists() and time.monotonic() < deadline:
-              try:
-                  pods = query(["get", "pods", "-l", f"ppu-job={resource}", "-o", "json"])
-                  for pod in pods["items"]:
-                      metadata = pod["metadata"]
-                      uid = metadata["uid"]
-                      summary = {
-                          "pod": metadata["name"], "uid": uid,
-                          "node": pod["spec"].get("nodeName"),
-                          "status": pod.get("status", {}),
-                      }
-                      serialized = json.dumps(summary, sort_keys=True)
-                      changed = previous.get(uid) != serialized
-                      if changed:
-                          print("[pod-watch] " + serialized, flush=True)
-                          previous[uid] = serialized
-                      if changed or time.monotonic() - last_events.get(uid, 0) > 60:
-                          events = query([
-                              "get", "events", "--field-selector", f"involvedObject.uid={uid}",
-                              "-o", "json",
-                          ])
-                          for event in events["items"]:
-                              print("[pod-event] " + json.dumps({
-                                  key: event.get(key) for key in (
-                                      "type", "reason", "message", "count", "firstTimestamp", "lastTimestamp",
-                                  )
-                              }), flush=True)
-                          last_events[uid] = time.monotonic()
-              except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
-                  print(f"[pod-watch] diagnostic query failed: {error}", flush=True)
-              for _ in range(10):
-                  if stop.exists():
-                      break
-                  time.sleep(1)
-          print("[pod-watch] stopped", flush=True)
-          POD_WATCH
-          if [[ -x /opt/bin/kubectl ]]; then
-            export PATH="/opt/bin:${PATH}"
-          elif ! command -v kubectl >/dev/null 2>&1; then
-            echo "::warning::Pod startup evidence has no kubectl client; workload scope is unchanged"
-            exit 0
-          fi
-          for resource in pods events; do
-            if [[ "$(timeout 15 kubectl auth can-i list "${resource}" -n "${NAMESPACE}")" != yes ]]; then
-              echo "::warning::Pod startup evidence cannot list ${resource}; workload scope is unchanged"
-            fi
-          done
-          RUNNER_TRACKING_ID= nohup python3 -u "${RUNNER_TEMP}/sail-pod-watch.py" \
-            > "${RUNNER_TEMP}/sail-pod-watch.log" 2>&1 < /dev/null &
-
       - name: Run CPU SAIL test cases on Zhenwu-M890
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
           nproc_per_node: 4
           node_selector: ${{ env.NODE_SELECTOR }}
           host_volumes: ${{ env.HOST_VOLUMES }}
-          image: ${{ steps.image.outputs.image }}
+          image: ${{ needs.resolve-image.outputs.image }}
           namespace: ${{ env.NAMESPACE }}
           source_dir: ${{ env.SOURCE_DIR }}
           timeout_minutes: 60
@@ -494,13 +231,3 @@ jobs:
             CPU_PYTEST
             echo "[ppu-cpu-sail] CPU test groups passed"
             PPU_CPU_SAIL_TEST
-
-      - name: Print preserved Pod startup evidence
-        if: always()
-        shell: bash
-        run: |
-          touch "${RUNNER_TEMP}/sail-pod-watch.stop"
-          if [ -f "${RUNNER_TEMP}/sail-pod-watch.log" ]; then
-            sleep 2
-            cat "${RUNNER_TEMP}/sail-pod-watch.log"
-          fi

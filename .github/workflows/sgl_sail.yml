@@ -52,8 +52,6 @@ jobs:
       image: ${{ needs.resolve-image.outputs.image }}
       timeout-minutes: 35
       job-timeout-minutes: 65
-      nnodes: 0
-      nproc-per-node: 8
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
       PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
