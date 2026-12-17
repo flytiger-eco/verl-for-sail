@@ -5,6 +5,11 @@ run-name: "Megatron-SGLang · worker profiling"
 
 on:
   workflow_dispatch:
+    inputs:
+      asight-self-test:
+        description: Only test the Asight adapter on CPU, without allocating PPUs
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -64,6 +69,7 @@ jobs:
     with:
       workflow: e2e_ppo_trainer_megatron_sglang.yml
       job: e2e_ppo_trainer_megatron-deepseek
+      asight-self-test: ${{ github.event_name == 'workflow_dispatch' && inputs.asight-self-test || false }}
       backend: sglang
       image: ${{ needs.resolve-image.outputs.image }}
       timeout-minutes: 120
@@ -74,7 +80,7 @@ jobs:
 
   e2e_ppo_trainer_megatron-qwen3:
     needs: resolve-image
-    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    if: ${{ needs.resolve-image.outputs.exists == 'true' && !inputs.asight-self-test }}
     uses: ./.github/workflows/_sail_run_job.yml
     with:
       workflow: e2e_ppo_trainer_megatron_sglang.yml
