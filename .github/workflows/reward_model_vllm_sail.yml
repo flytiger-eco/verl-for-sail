@@ -1,0 +1,42 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: reward_model_vllm_sail
+
+on:
+  push:
+    branches: [main, v0.*, v0100v010]
+  pull_request:
+    branches: [main, v0.*, v0100v010]
+    paths:
+      - "verl/**/*.py"
+      - ".github/workflows/reward_model_vllm_sail.yml"
+      - "tests/experimental/reward_loop/**"
+      - "tests/special_e2e/run_v1_colocate_async_disrm.sh"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  reward_model_vllm:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: reward_model_vllm.yml
+      job: reward_model_vllm
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 30
+      job-timeout-minutes: 60
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
