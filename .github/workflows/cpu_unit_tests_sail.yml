@@ -10,6 +10,11 @@ name: cpu_unit_tests_sail
 on:
   # Use the SGLang image available on this branch.
   workflow_dispatch:
+    inputs:
+      check-assets-only:
+        description: Check model availability from the CPU runner without allocating PPUs
+        type: boolean
+        default: false
   # Trigger logic and scope mirror cpu_unit_tests.yml.
   push:
     branches:
@@ -47,7 +52,68 @@ defaults:
     shell: bash
 
 jobs:
+  check-assets:
+    if: inputs.check-assets-only && github.repository == 'flytiger-eco/verl-for-sail'
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the configured model store and its mount aliases
+        env:
+          MODEL_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["MODEL_ROOT"])
+          if not root.is_absolute() or ".." in root.parts or root == Path("/"):
+              raise SystemExit("Invalid model root")
+          mounts = []
+          for pair in os.environ["HOST_VOLUMES"].split(","):
+              host, sep, pod = pair.partition(":")
+              if sep and host.startswith("/") and pod.startswith("/"):
+                  mounts.append((Path(host), Path(pod)))
+
+          required = [
+              "Qwen/Qwen2.5-0.5B",
+              "Qwen/Qwen2.5-0.5B-Instruct",
+              "Qwen/Qwen3-VL-2B-Instruct",
+              "Qwen/Qwen3-8B-Base",
+              "Skywork/Skywork-Reward-V2-Llama-3.2-1B",
+          ]
+
+          def state(path):
+              try:
+                  return "present" if path.stat().st_size else "empty"
+              except OSError as e:
+                  return type(e).__name__
+
+          # Never print a physical path, a secret, or the contents of the NAS.
+          candidates = {"configured": root}
+          for i, (host, pod) in enumerate(mounts):
+              print(f"mount {i}: host={state(host)}, pod={state(pod)}")
+              for mount in (pod, host):
+                  if not root.is_relative_to(mount):
+                      continue
+                  relative = root.relative_to(mount)
+                  for j, (other_host, other_pod) in enumerate(mounts):
+                      candidates[f"host {j}"] = other_host / relative
+                      candidates[f"pod {j}"] = other_pod / relative
+          seen = set()
+          for name, path in candidates.items():
+              for layout, base in [("direct", path), ("nested", path / "models")]:
+                  if base in seen:
+                      continue
+                  seen.add(base)
+                  checks = [state(base / rel / "config.json") for rel in required]
+                  print(f"{name} {layout}: root={state(base)}, parent={state(base.parent)}, "
+                        f"configs={checks}, gsm8k={state(base / 'hf_data/gsm8k')}")
+          PY
+
   resolve-image:
+    if: ${{ !inputs.check-assets-only }}
     uses: ./.github/workflows/_sail_resolve_image.yml
     with:
       backend: sglang
