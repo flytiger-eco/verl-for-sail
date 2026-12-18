@@ -100,16 +100,33 @@ jobs:
                 print(f"[storage] mount {i}: configured={root.is_relative_to(mount)}, "
                       f"state={status}, shared={mount.stat().st_dev != Path('/').stat().st_dev}", flush=True)
                 if relative is not None:
-                    candidates[f"alias {i}"] = mount / relative
-                for subdir in ("", "shared", "public", "devops", "verl", "devops/verl", "devops/verl-for-sail"):
-                    candidates[f"mount {i} {subdir}"] = mount / subdir
+                    for start in range(len(relative.parts)):
+                        for prefix in ("", "shared", "public", "devops", "devops/cache", "verl"):
+                            label = f"alias {i} suffix {start} {prefix}"
+                            candidates[label] = mount / prefix / Path(*relative.parts[start:])
+                # Check only project-specific or shared model directories, without
+                # logging the directory names, reading private files or following links.
+                for subdir in ("", "shared", "public", "devops", "devops/cache", "verl", "devops/verl", "devops/verl-for-sail"):
+                    parent = mount / subdir
+                    candidates[f"mount {i} {subdir}"] = parent
+                    if not parent.is_dir() or parent.is_symlink():
+                        continue
+                    for child in parent.iterdir():
+                        if "verl" not in child.name.lower() and child.name.lower() not in {
+                            "hf_models", "hf-models", "hf_cache", "model", "models", "hf_data", "huggingface", "modelzoo"
+                        }:
+                            continue
+                        if not child.is_symlink() and child.is_dir():
+                            candidates[f"project {i} {len(candidates)}"] = child
             found = False
             for name, path in candidates.items():
                 for layout, base in (("direct", path), ("nested", path / "models")):
                     count = sum((base / rel / "config.json").is_file() for rel in required)
                     datasets = (base / "hf_data/gsm8k").is_dir() or (base.parent / "hf_data/gsm8k").is_dir()
-                    if count or datasets:
-                        print(f"[storage] {name} {layout}: configs={count}, gsm8k={datasets}", flush=True)
+                    cached = sum((base / ("models--" + rel.replace("/", "--")) / "refs/main").is_file()
+                                 for rel in required)
+                    if count or datasets or cached:
+                        print(f"[storage] {name} {layout}: configs={count}, gsm8k={datasets}, cached={cached}", flush=True)
                     found |= count == len(required)
             if not found:
                 raise SystemExit("[storage] No complete model store is visible in the test pod")
