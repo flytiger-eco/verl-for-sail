@@ -101,15 +101,41 @@ jobs:
                   for j, (other_host, other_pod) in enumerate(mounts):
                       candidates[f"host {j}"] = other_host / relative
                       candidates[f"pod {j}"] = other_pod / relative
+          # Limit the lookup to standard shared model/cache layouts on the
+          # configured mounts. Do not traverse unrelated user directories.
+          for j, (host, pod) in enumerate(mounts):
+              for side, mount in (("host", host), ("pod", pod)):
+                  if not mount.is_dir():
+                      continue
+                  for prefix in ("", "shared", "cache", "public", "devops", "verl", "devops/verl", "devops/verl-for-sail"):
+                      for folder in ("models", "hf_models", "model", "huggingface", "huggingface/hub", "hf_cache"):
+                          label = f"{side} {j} {prefix}/{folder}"
+                          candidates[label] = mount / prefix / folder
           seen = set()
+          found = 0
           for name, path in candidates.items():
               for layout, base in [("direct", path), ("nested", path / "models")]:
                   if base in seen:
                       continue
                   seen.add(base)
+                  if not base.is_dir():
+                      continue
                   checks = [state(base / rel / "config.json") for rel in required]
-                  print(f"{name} {layout}: root={state(base)}, parent={state(base.parent)}, "
-                        f"configs={checks}, gsm8k={state(base / 'hf_data/gsm8k')}")
+                  cached = [state(base / ("models--" + rel.replace("/", "--")) / "refs/main") for rel in required]
+                  print(f"store {name} {layout}: configs={checks.count('present')}, "
+                        f"cached={cached.count('present')}, gsm8k={state(base / 'hf_data/gsm8k')}")
+                  if "present" in checks or "present" in cached:
+                      found += 1
+          print(f"Readable model stores: {found}")
+          if not found:
+              from urllib.request import urlopen
+              for site in ("huggingface.co", "hf-mirror.com"):
+                  try:
+                      with urlopen("https://" + site + "/api/models/Qwen/Qwen2.5-0.5B", timeout=10) as response:
+                          print(f"Public metadata {site}: {response.status} {response.headers.get_content_type()}")
+                  except OSError as exc:
+                      print(f"Public metadata {site}: {type(exc).__name__}")
+              raise SystemExit("No matching model store visible from the CPU runner")
           PY
 
   resolve-image:
