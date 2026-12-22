@@ -38,16 +38,16 @@ _CARVE_IGNORE = [r"re:.*layers\.(0|1|6|7)\.mlp\.experts\..*"]
 _HF = SimpleNamespace(num_hidden_layers=8, num_experts=2)
 
 
-def _load_rollout_utils():
+def _load_rollout_utils(name):
     # Load by path: the verl.utils.vllm package imports vLLM.
-    path = _REPO_ROOT / "verl/utils/vllm/vllm_nvfp4_per_token_utils.py"
-    spec = importlib.util.spec_from_file_location("vllm_nvfp4_per_token_utils_under_test", path)
+    path = _REPO_ROOT / "verl/utils/vllm" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-_ROLLOUT = _load_rollout_utils()
+_ROLLOUT = _load_rollout_utils("vllm_nvfp4_per_token_utils")
 
 
 def _config(ignore=_CARVE_IGNORE):
@@ -306,6 +306,9 @@ _LAYERS_0_3_BF16 = _config([r"re:.*layers\.(0|3)\.mlp\.experts\..*"])
 @pytest.fixture
 def vllm_method_types(monkeypatch):
     """Serve the fake method classes from the vLLM modules the attestation imports."""
+    # The per-token check imports this shared helper lazily. Load the real scale
+    # checks by path too, without importing the optional vLLM runtime on CPU.
+    monkeypatch.setitem(sys.modules, "verl.utils.vllm.vllm_fp4_utils", _load_rollout_utils("vllm_fp4_utils"))
     ct_moe = ModuleType("compressed_tensors_moe")
     ct_moe.CompressedTensorsMoEMethod = SimpleNamespace(
         _verl_nvfp4_per_token_method=CompressedTensorsW4A4Nvfp4PerTokenMoEMethod
