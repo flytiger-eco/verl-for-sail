@@ -268,16 +268,31 @@ jobs:
 
             child = r'''
             import faulthandler
+            import importlib.util
             import os
             import sys
             import pytest
+
+            class CpuNvfp4:
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_fixture_setup(self, fixturedef, request):
+                    # The SGLang image lacks vLLM. Load the real scale validator
+                    # without importing the optional runtime in the package init.
+                    if fixturedef.argname != "vllm_method_types" or importlib.util.find_spec("vllm") is not None:
+                        return
+                    name = "verl.utils.vllm.vllm_fp4_utils"
+                    spec = importlib.util.spec_from_file_location(name, "verl/utils/vllm/vllm_fp4_utils.py")
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    request.getfixturevalue("monkeypatch").setitem(sys.modules, name, module)
+
             faulthandler.enable()
             faulthandler.dump_traceback_later(900, repeat=True)
             args = ["-s", "-x", "--asyncio-mode=auto"]
             # Newer pytest releases fail unhandled coroutines without this warning.
             if hasattr(pytest, "PytestUnhandledCoroutineWarning"):
                 args.extend(["-W", "error::pytest.PytestUnhandledCoroutineWarning"])
-            result = pytest.main([*args, "tests/"])
+            result = pytest.main([*args, "tests/"], plugins=[CpuNvfp4()])
             faulthandler.cancel_dump_traceback_later()
             print(f"[ppu-cpu-sail] pytest.main completed teardown: exit={int(result)}", flush=True)
             sys.stdout.flush()

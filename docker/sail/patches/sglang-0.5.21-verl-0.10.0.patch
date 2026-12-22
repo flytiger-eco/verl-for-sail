@@ -1,0 +1,155 @@
+SAIL SGLang 0.5.21 (048d1e3eba4e482024eafe5387aaaa657580816f) for verl v0.10.0
+
+Only the SAIL image enables implicit tensor update sessions. A legacy client
+flushes once after its final bucket. Native callers still use explicit sessions.
+Keep IPC senders alive until the TP leader finishes the HTTP request.
+
+diff --git a/python/sglang/srt/entrypoints/EngineBase.py b/python/sglang/srt/entrypoints/EngineBase.py
+index f4af4df..d151565 100644
+--- a/python/sglang/srt/entrypoints/EngineBase.py
++++ b/python/sglang/srt/entrypoints/EngineBase.py
+@@ -45,15 +45,14 @@ class EngineBase(ABC):
+         """Flush the cache of the engine."""
+         pass
+
+-    @abstractmethod
++    # Pre-session HTTP clients (verl 0.10.0) only implement tensor updates.
+     def begin_weight_update(self, selector: str = "all"):
+-        """Open a weight-update session; update_weights_from_* must run inside one."""
+-        pass
++        """Open an explicit session on engines that implement the 0.5.21 protocol."""
++        raise NotImplementedError("This adapter uses implicit weight updates")
+
+-    @abstractmethod
+     def end_weight_update(self):
+         """Close the weight-update session and finalize quantized weights."""
+-        pass
++        raise NotImplementedError("This adapter uses implicit weight updates")
+
+     @abstractmethod
+     def update_weights_from_tensor(
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 1b38360..242ca37 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1722,7 +1722,7 @@ class Scheduler(
+                 (TokenizedEmbeddingReqInput, self.handle_embedding_request),
+                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
+                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
+-                (FlushCacheReqInput, self.flush_wrapper.handle),
++                (FlushCacheReqInput, self._handle_flush_cache),
+                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
+                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
+                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
+@@ -2219,6 +2219,12 @@ class Scheduler(
+             get_forward_ct=lambda: self.forward_ct,
+         )
+
++    def _handle_flush_cache(self, recv_req: FlushCacheReqInput):
++        # Finalize only an implicit session. Internal cache evictions and native
++        # clients with explicit begin/end calls must not close a weight update.
++        self.weight_updater.finish_implicit_weight_update()
++        return self.flush_wrapper.handle(recv_req)
++
+     def init_weight_updater(self) -> None:
+         self.weight_updater = SchedulerWeightUpdaterManager(
+             tp_worker=self.tp_worker,
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index d9a1173..40a5907 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+
+ import logging
++import os
+ import time
+ import traceback
+ from contextlib import contextmanager
+@@ -82,6 +83,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
+     # recorded at begin so end finalizes the same runners
+     selector: str
+     loaded_weights: bool = False
++    implicit: bool = False
+
+
+ @dataclass(kw_only=True, slots=True)
+@@ -216,6 +218,28 @@ class SchedulerWeightUpdaterManager:
+
+     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
+         """Update the online model parameter from tensors on the selected runners."""
++        if self._session is None and os.getenv("VERL_SAIL_LEGACY_WEIGHT_UPDATE") == "1":
++            # Legacy verl sends a stream of buckets with no explicit begin/end.
++            # Use the native session so quantized weights are restored only once.
++            self.begin_weight_update(BeginWeightUpdateReqInput(selector=recv_req.selector))
++            self._session = msgspec.structs.replace(self._session, implicit=True)
++        if self._session is not None and self._session.implicit:
++            result = None
++            try:
++                result = self._apply_tensor_update(recv_req)
++                return result
++            finally:
++                # Delta updates mark their final bucket. Full updates issue a
++                # separate flush request after the last bucket instead.
++                if recv_req.flush_cache or result is None or not result.success:
++                    self.finish_implicit_weight_update()
++        return self._apply_tensor_update(recv_req)
++
++    def finish_implicit_weight_update(self):
++        if self._session is not None and self._session.implicit:
++            self.end_weight_update(EndWeightUpdateReqInput())
++
++    def _apply_tensor_update(self, recv_req: UpdateWeightsFromTensorReqInput):
+         if self._session is None:
+             return UpdateWeightsFromTensorReqOutput(
+                 success=False,
+diff --git a/python/sglang/srt/weight_sync/utils.py b/python/sglang/srt/weight_sync/utils.py
+index b7a969c..25e17fa 100644
+--- a/python/sglang/srt/weight_sync/utils.py
++++ b/python/sglang/srt/weight_sync/utils.py
+@@ -6,6 +6,7 @@ from torch.distributed.device_mesh import DeviceMesh
+ from torch.distributed.tensor import DTensor
+
+ from sglang.srt.entrypoints.engine import Engine
++from sglang.srt.entrypoints.EngineBase import EngineBase
+ from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+ from sglang.srt.model_executor.model_runner_components.weight_updater import (
+     LocalSerializedTensor,
+@@ -23,8 +24,8 @@ async def update_weights(
+     """
+     Update weights for the inference engine.
+     This function is designed to be stateless, so that the caller process could keep the stateful engine.
+-    The caller must hold an open weight-update session (engine.begin_weight_update() ...
+-    engine.end_weight_update()) around one or more calls.
++    Native clients hold an explicit session. Legacy verl ends its update with
++    a separate flush_cache request after all buckets have been sent.
+     Example Use Case:
+         - Multiple Producer Process will call this function in a SPMD style
+
+@@ -71,7 +72,10 @@ async def update_weights(
+         group=device_mesh[device_mesh_key].get_group(),
+     )
+
+-    if infer_tp_rank == 0:
++    try:
++        if infer_tp_rank != 0:
++            return
++
+         # Use zip(*) to "transpose" the data structure.
+         # After transpose, the data structure is like:
+         # [
+@@ -102,7 +106,14 @@ async def update_weights(
+             load_format=load_format,
+         )
+
++        if getattr(type(engine), "begin_weight_update", None) is EngineBase.begin_weight_update:
++            update_weights_request.flush_cache = False
+         return await engine.update_weights_from_tensor(update_weights_request)
++    finally:
++        # Keep every sender's IPC tensors alive until TP rank 0 finishes the
++        # HTTP call, including when the server rejects a bucket.
++        if infer_tp_size > 1:
++            dist.barrier(group=device_mesh[device_mesh_key].get_group())
+
+
+ def _preprocess_tensor_for_update_weights(tensor: torch.Tensor):

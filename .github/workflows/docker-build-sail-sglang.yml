@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - "docker/sail/Dockerfile.sail_0100.sglang"
+      - "docker/sail/patches/sglang-*.patch"
       - ".github/workflows/docker-build-sail-sglang.yml"
       # Source files copied into the image; rebuild on source-only changes too
       # so the rolling branch image does not go stale.
@@ -24,6 +25,7 @@ on:
       - "v*"
     paths:
       - "docker/sail/Dockerfile.sail_0100.sglang"
+      - "docker/sail/patches/sglang-*.patch"
       - ".github/workflows/docker-build-sail-sglang.yml"
       # Source files copied into the image; rebuild on source-only changes too
       # so the rolling branch image does not go stale.

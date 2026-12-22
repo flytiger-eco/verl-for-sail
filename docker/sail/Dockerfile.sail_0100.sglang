@@ -429,13 +429,20 @@ RUN python -m pip install --no-deps --no-build-isolation --timeout 600 --retries
 # Step 4: Build SGLang 0.5.21 from the pinned SAIL source
 # =====================================================================
 
+# verl v0.10.0 sends tensor buckets followed by a cache flush. Allow SGLang
+# to manage that session while preserving its native explicit update API.
+ENV VERL_SAIL_LEGACY_WEIGHT_UPDATE=1
+
 # Build only the gRPC Rust extension. Reuse the Cargo registry across builds.
 RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=bind,source=docker/sail/patches/sglang-0.5.21-verl-0.10.0.patch,target=/tmp/sglang-verl.patch \
     set -eux; \
     export GIT_TERMINAL_PROMPT=0; \
     git init /opt/sglang-for-sail; \
     git -C /opt/sglang-for-sail fetch --no-tags --depth=1 "${SGLANG_REPO}" "${SGLANG_COMMIT}"; \
     git -C /opt/sglang-for-sail checkout --detach "${SGLANG_COMMIT}"; \
+    git -C /opt/sglang-for-sail apply --check --whitespace=error /tmp/sglang-verl.patch; \
+    git -C /opt/sglang-for-sail apply --whitespace=error /tmp/sglang-verl.patch; \
     test -f /opt/sglang-for-sail/rust/Cargo.toml; \
     test -d /opt/sglang-for-sail/proto; \
     grep -Fxq "version = \"${SGLANG_VERSION}\"" /opt/sglang-for-sail/python/pyproject.toml; \
@@ -537,6 +544,10 @@ import modelopt
 from cupy.cuda.nccl import NcclCommunicator
 from numba import njit
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+from sglang.srt.entrypoints.EngineBase import EngineBase
+
+assert not ({"begin_weight_update", "end_weight_update"} & EngineBase.__abstractmethods__)
+print("SGLang legacy weight update interface verified")
 
 # Exercise the same Parquet writer as the GSM8K and Geometry3K preprocessors.
 from io import BytesIO

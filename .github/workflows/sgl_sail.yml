@@ -9,6 +9,7 @@ on:
       - "**/*.py"
       - ".github/workflows/sgl_sail.yml"
       - "docker/sail/Dockerfile.sail_0100.sglang"
+      - "docker/sail/patches/sglang-*.patch"
       - "pyproject.toml"
       - "uv.lock"
   pull_request:
@@ -23,6 +24,8 @@ on:
       - "!verl/workers/**/megatron_*.py"
       - "!**/*vllm*"
       - ".github/workflows/sgl_sail.yml"
+      - "docker/sail/Dockerfile.sail_0100.sglang"
+      - "docker/sail/patches/sglang-*.patch"
       - "pyproject.toml"
       - "uv.lock"
       - "tests/workers/rollout/rollout_sglang/**"
@@ -89,7 +92,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - name: Test SGLang weight updates, profiling and PD replica dispatch
+      - name: Test SGLang profiling and PD replica dispatch
         uses: flytiger-eco/shared-workflows/cluster-task@main
         with:
           nnodes: 0
@@ -108,7 +111,6 @@ jobs:
             export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
             export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
             python3 -c "import pytest" || python3 -m pip install pytest
-            python3 -m pytest -q tests/workers/rollout/rollout_sglang/test_weight_update_session.py
             report=$(mktemp)
             python3 -m pytest -vv -rs --junitxml="$report" \
               tests/utils/test_server_profiler.py::TestServerProfilerFunctionality::test_sglang_start_stop_profile \

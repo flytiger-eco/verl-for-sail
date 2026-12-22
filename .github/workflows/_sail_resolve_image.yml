@@ -176,7 +176,7 @@ jobs:
               return false;
             }
 
-            // A Dockerfile change must be tested with the image built by this push.
+            // Dockerfile and SGLang patch changes must use the image from this push.
             let requireNewImage = false;
             if (eventName === 'push' && refName === 'v0100v010') {
               const before = context.payload.before;
@@ -187,7 +187,9 @@ jobs:
                   ...context.repo, basehead: `${before}...${testSha}`,
                 });
                 const dockerfile = `docker/sail/Dockerfile.sail_0100.${backend}`;
-                requireNewImage = !data.files || data.files.some(file => file.filename === dockerfile);
+                requireNewImage = !data.files || data.files.some(({ filename }) =>
+                  filename === dockerfile ||
+                  (backend === 'sglang' && /^docker\/sail\/patches\/sglang-[^/]*\.patch$/.test(filename)));
               }
             }
             if (!requireNewImage && reusePublished && await usePublished()) return;
@@ -232,7 +234,7 @@ jobs:
             }
 
             if (requireNewImage) {
-              core.setFailed(`no published ${backend} image for Dockerfile change at ${testSha}`);
+              core.setFailed(`no published ${backend} image for build input change at ${testSha}`);
               return;
             }
             if (await usePublished(build?.id)) return;
