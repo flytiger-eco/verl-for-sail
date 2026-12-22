@@ -100,9 +100,9 @@ transformer-engine==2.21.0+v0.1.0.ppu2.2.1
 EOF
 
 # Build isolation would hide torch from the vendor's wheel selector.
-# Keep the downloaded wheels available for a retry within the same build.
-RUN --mount=type=cache,id=verl0100-sail-cu130-pt213,target=/root/.cache/pip,sharing=locked \
-    python -m pip install --no-deps --no-build-isolation -r /opt/verl-env/ppu.txt && \
+# PPU installers rename downloaded wheels into pip's wheel directory. Keep
+# both paths on the container filesystem to avoid EXDEV on a cache mount.
+RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation -r /opt/verl-env/ppu.txt && \
     cat /opt/verl-env/ppu.txt >> "$PIP_CONSTRAINT"
 
 # =====================================================================
