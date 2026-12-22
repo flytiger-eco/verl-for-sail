@@ -45,7 +45,7 @@ from verl.utils.sglang.sglang_quant_utils import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter
+from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter, weight_update_session
 from verl.workers.rollout.sglang_rollout.utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
@@ -368,32 +368,39 @@ class ServerAdapter(BaseRollout):
                 if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
                 else ()
             )
-            async for params_batch in get_named_tensor_buckets(
-                weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
-            ):
-                load_format = None
+            load_format = LOADER_FQN if use_quantized_refit else None
+            async with weight_update_session(self._engine):
+                async for params_batch in get_named_tensor_buckets(
+                    weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
+                ):
+                    await self._send_weight_bucket(params_batch, load_format)
                 if use_quantized_refit:
-                    load_format = LOADER_FQN
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=load_format,
-                )
-            if use_quantized_refit:
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=LOADER_FQN,
-                )
+                    await self._send_weight_bucket(finalize_tensors(), load_format)
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
+
+    async def _send_weight_bucket(self, params_batch, load_format: str | None) -> None:
+        ipc_batch = [(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch]
+        try:
+            await sgl_update_weights(
+                engine=self._engine,
+                params_batch=ipc_batch,
+                device_mesh_key="infer_tp",
+                device_mesh=self.device_mesh,
+                load_format=load_format,
+            )
+        finally:
+            self._wait_for_weight_read()
+
+    def _wait_for_weight_read(self) -> None:
+        # Non-leaders return after gathering IPC handles. Keep their tensors alive
+        # until the leader's HTTP request finishes, even when the server rejects it.
+        mesh = self.device_mesh["infer_tp"]
+        if mesh.size() > 1:
+            torch.distributed.barrier(group=mesh.get_group())
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.
@@ -408,10 +415,14 @@ class ServerAdapter(BaseRollout):
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
         applied = 0
-        for named, is_last in flushes:
-            await self._update_weights_delta_flush(named, flush_cache=is_last)
-            applied += 1
-            del named
+        async with weight_update_session(self._engine):
+            for named, is_last in flushes:
+                try:
+                    await self._update_weights_delta_flush(named, flush_cache=is_last)
+                finally:
+                    self._wait_for_weight_read()
+                applied += 1
+                del named
         if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
             await self.server_actor.set_global_steps.remote(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)

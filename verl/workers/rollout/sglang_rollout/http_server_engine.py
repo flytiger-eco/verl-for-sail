@@ -352,6 +352,12 @@ class HttpServerAdapter(EngineBase):
 
         raise RuntimeError(f"Failed to complete request to {endpoint} after {self.max_attempts} attempts")
 
+    def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        return self._make_request("begin_weight_update", {"selector": selector})
+
+    def end_weight_update(self) -> dict[str, Any]:
+        return self._make_request("end_weight_update")
+
     def update_weights_from_tensor(self, req: UpdateWeightsFromTensorReqInput) -> dict[str, Any]:
         """Update model weights from tensor data.
 
@@ -755,6 +761,12 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         """
         return await self._make_async_request("resume_memory_occupation", {"tags": tags})
 
+    async def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        return await self._make_async_request("begin_weight_update", {"selector": selector})
+
+    async def end_weight_update(self) -> dict[str, Any]:
+        return await self._make_async_request("end_weight_update")
+
     async def update_weights_from_tensor(
         self,
         req: UpdateWeightsFromTensorReqInput,
@@ -988,3 +1000,18 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             Dict[str, Any]: Server response indicating abort status
         """
         return await self._make_async_request("abort_request", {"rid": rid, "abort_all": abort_all})
+
+
+@asynccontextmanager
+async def weight_update_session(engine: Optional[AsyncHttpServerAdapter]):
+    """Open one session per server for all buckets, including quantization finalization."""
+    # Only the TP leader has an HTTP client. Older SGLang versions have no session API.
+    if engine is None or not hasattr(EngineBase, "begin_weight_update"):
+        yield
+        return
+
+    await engine.begin_weight_update()
+    try:
+        yield
+    finally:
+        await engine.end_weight_update()

@@ -24,7 +24,7 @@ WORKDIR /opt
 # Step 1: Environment configuration and system dependencies
 # =====================================================================
 
-# Use only the Flytiger index for Python packages, including PPU wheels.
+# Use the Flytiger index for all packages except the two hash-locked wheels below.
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_CONFIG_FILE=/dev/null \
     PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
@@ -155,6 +155,8 @@ cuda-core==0.3.1+v0.1.0.ppu2.2.0
 cuda-pathfinder==1.5.5
 cuda-python==13.0.0+v0.1.0.ppu2.2.0
 cuda-toolkit==13.0.3.0
+# Ray Collective needs NcclCommunicator, missing from the base image's CuPy 14.
+cupy==13.6.0+v0.1.0.ppu2.1.1
 cycler==0.12.1
 cython==3.3.0
 datasets==5.2.0
@@ -170,6 +172,7 @@ easydict==1.13
 einops==0.8.2
 executing==2.2.1
 fastapi==0.137.0
+fastrlock==0.8.4
 filelock==4.2.12
 filetype==1.2.0
 fla-core==0.5.2+v0.1.0.ppu2.2.1
@@ -213,7 +216,8 @@ kernels==0.14.1
 kernels-data==0.16.2
 kiwisolver==1.5.0
 lark==1.2.2
-liger-kernel==0.8.5+v0.1.0.ppu2.2.1
+# The PPU wheel omits ops.experimental. Use the complete wheel from uv.lock.
+liger-kernel @ https://files.pythonhosted.org/packages/58/9f/c54c1285491e530c898de7be389368265660a2292afc18777f5d6c37f0ad/liger_kernel-0.8.4-py3-none-any.whl#sha256=9a5f184020080917111aba265ccf260547d7d93274829d6f02196d387a6a4111
 llguidance==1.7.6
 llvmlite==0.47.0
 loguru==0.7.3
@@ -242,7 +246,8 @@ nccl4py==0.5.0
 nest-asyncio==1.6.0
 networkx==3.6.1
 ninja==1.13.0
-numba==0.65.1+v0.1.0.ppu2.2.0
+# The PPU build targets the NumPy 1.x ABI. Use the NumPy 2 compatible wheel from uv.lock.
+numba @ https://files.pythonhosted.org/packages/69/47/a415af0283e4db0398104c6d1c11c9861a98dc67a7aa442a7769ed5d6196/numba-0.65.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=52bc6f3ceb8fcaff9b2ae26b4c6b1e9fee39db8d355534c0fe4f39a901246b84
 numpy==2.4.6
 nvdlfw-inspect==0.2.2
 nvidia-cuda-cccl==13.3.3.4.1
@@ -493,6 +498,10 @@ expected = {
     "datasets": "5.2.0",
     "pyarrow": "24.0.0",
     "ray": "2.55.1",
+    "cupy": "13.6.0+v0.1.0.ppu2.1.1",
+    "fastrlock": "0.8.4",
+    "liger-kernel": "0.8.4",
+    "numba": "0.65.1",
     "sglang": "0.5.21",
     "megatron-core": "0.19.0",
     "megatron-bridge": "0.6.2",
@@ -512,6 +521,8 @@ for name, prefix in expected.items():
     if name == "verl":
         # The v0.10.0 tag declares 0.10.0.dev, normalized by setuptools to 0.10.0.dev0.
         assert actual in {"0.10.0", "0.10.0.dev0"}, (name, actual, prefix)
+    elif name in {"cupy", "liger-kernel", "numba"}:
+        assert actual == prefix, (name, actual, prefix)
     else:
         assert actual.split("+", 1)[0] == prefix, (name, actual, prefix)
     versions.append(f"{name}=={actual}")
@@ -523,6 +534,9 @@ assert Version(version("torchao")) >= Version("0.16.0"), "PEFT 0.19.1 requires t
 import verl, sglang, megatron.core, transformer_engine.pytorch
 import deep_ep, flash_attn, fla, cupy, apex
 import modelopt
+from cupy.cuda.nccl import NcclCommunicator
+from numba import njit
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
 
 # Exercise the same Parquet writer as the GSM8K and Geometry3K preprocessors.
 from io import BytesIO
