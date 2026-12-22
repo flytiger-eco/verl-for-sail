@@ -8,6 +8,7 @@ on:
     paths:
       - "**/*.py"
       - ".github/workflows/sgl_sail.yml"
+      - "docker/sail/Dockerfile.sail_0100.sglang"
       - "pyproject.toml"
       - "uv.lock"
   pull_request:

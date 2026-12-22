@@ -176,8 +176,21 @@ jobs:
               return false;
             }
 
-            // The first push has no published image yet. Wait for its build below.
-            if (reusePublished && await usePublished()) return;
+            // A Dockerfile change must be tested with the image built by this push.
+            let requireNewImage = false;
+            if (eventName === 'push' && refName === 'v0100v010') {
+              const before = context.payload.before;
+              if (!before || /^0+$/.test(before)) {
+                requireNewImage = true;
+              } else {
+                const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...context.repo, basehead: `${before}...${testSha}`,
+                });
+                const dockerfile = `docker/sail/Dockerfile.sail_0100.${backend}`;
+                requireNewImage = !data.files || data.files.some(file => file.filename === dockerfile);
+              }
+            }
+            if (!requireNewImage && reusePublished && await usePublished()) return;
 
             let build = null;
             for (let i = 0; !isFork && i < 20 && !build; i++) {
@@ -215,8 +228,12 @@ jobs:
                 core.info(`image build published ${image}`);
                 return;
               }
-              core.info('image build did not record a published image; checking earlier builds');
+              if (!requireNewImage) core.info('image build did not record a published image; checking earlier builds');
             }
 
+            if (requireNewImage) {
+              core.setFailed(`no published ${backend} image for Dockerfile change at ${testSha}`);
+              return;
+            }
             if (await usePublished(build?.id)) return;
             core.setFailed(`no compatible published image found; run Build verl ${backend} Image with publishing enabled`);

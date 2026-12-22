@@ -300,6 +300,7 @@ ptyprocess==0.7.0
 pulp==3.3.2
 pure-eval==0.2.3
 py-spy==0.4.2
+pyarrow==24.0.0
 pyasn1==0.6.3
 pyasn1-modules==0.4.2
 pybase64==1.4.3
@@ -327,6 +328,8 @@ pyzmq==27.1.0
 quack-kernels==0.6.4
 qwen-vl-utils==0.0.14
 rapidyaml==0.15.2
+# The base image's Ray 2.31.0 assigns the same PPU to multiple ranks in a placement group.
+ray[default]==2.55.1
 referencing==0.37.0
 regex==2026.5.9
 requests==2.34.2
@@ -487,6 +490,9 @@ from packaging.version import Version
 
 expected = {
     "verl": "0.10.0",
+    "datasets": "5.2.0",
+    "pyarrow": "24.0.0",
+    "ray": "2.55.1",
     "sglang": "0.5.21",
     "megatron-core": "0.19.0",
     "megatron-bridge": "0.6.2",
@@ -517,6 +523,14 @@ assert Version(version("torchao")) >= Version("0.16.0"), "PEFT 0.19.1 requires t
 import verl, sglang, megatron.core, transformer_engine.pytorch
 import deep_ep, flash_attn, fla, cupy, apex
 import modelopt
+
+# Exercise the same Parquet writer as the GSM8K and Geometry3K preprocessors.
+from io import BytesIO
+from datasets import Dataset
+
+buffer = BytesIO()
+Dataset.from_dict({"prompt": ["smoke test"]}).to_parquet(buffer)
+assert buffer.getvalue().startswith(b"PAR1")
 
 Path("/opt/verl/versions.txt").write_text("\n".join(versions) + "\n")
 print("All component imports passed")
