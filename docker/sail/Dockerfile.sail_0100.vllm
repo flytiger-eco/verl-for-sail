@@ -24,7 +24,9 @@ WORKDIR /opt
 # This index also mirrors the generic Python dependencies used below.
 # VERL_USE_UV=0 keeps example scripts and Ray workers in the base environment.
 # A missing pin must fail the build. Never mix PPU and upstream CUDA wheels.
+# Avoid a first-call MKL VML crash in TaskRunner's CPU torch.exp.
 ENV VIRTUAL_ENV=/opt/vllm/.venv \
+    MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1 \
     VERL_USE_UV=0 \
     PATH=/opt/vllm/.venv/bin:${PATH} \
     PIP_CONFIG_FILE=/dev/null \
@@ -92,7 +94,6 @@ apex==24.4.1+v0.1.0.ppu2.2.0
 cupy==13.6.0+v0.1.0.ppu2.1.1
 fla-core==0.5.2+v0.1.0.ppu2.2.1
 flash-linear-attention==0.5.2+v0.1.0.ppu2.2.1
-liger-kernel==0.8.5+v0.1.0.ppu2.2.1
 megatron-core==0.19.0+v0.1.0.ppu2.2.0
 nvidia-modelopt==0.47.0+v0.1.0.ppu2.2.1
 torchdata==0.11.0+v0.1.0.ppu2.2.0
@@ -224,6 +225,34 @@ EOF
 RUN --mount=type=cache,id=verl0100-sail-cu130-pt213,target=/root/.cache/pip,sharing=locked \
     python -m pip install --no-deps --no-build-isolation -r /opt/verl-env/training.txt
 
+# The PPU 0.8.5 wheel imports an experimental module it does not ship.
+# Install the complete wheel pinned by verl's uv.lock.
+RUN python -m pip install --no-cache-dir --no-deps \
+        'https://files.pythonhosted.org/packages/58/9f/c54c1285491e530c898de7be389368265660a2292afc18777f5d6c37f0ad/liger_kernel-0.8.4-py3-none-any.whl#sha256=9a5f184020080917111aba265ccf260547d7d93274829d6f02196d387a6a4111'
+
+# Use the same VeOmni revision as verl v0.10.0. Its declared datasets
+# requirement conflicts with verl, so install the runtime pins without deps.
+# The three VeOmni/SFT jobs add Transformers 5.16.1 to this directory.
+# Keep Hub 1.x out of the vLLM base environment, which requires Hub >=2.
+COPY <<'EOF' /opt/verl-env/veomni.txt
+veomni @ https://codeload.github.com/ByteDance-Seed/VeOmni/tar.gz/3336c403bc86e68927bbc1259571402333e0facb#sha256=b050d692fa13b460d131e47c7c8a1d0bb24ca1c099cea06a12cce9f8c507f73c
+huggingface-hub==1.33.0
+blobfile==3.0.0
+lxml==6.1.1
+pycryptodomex==3.23.0
+# The LLM SFT matrix also exercises TorchTitan.
+torchtitan==0.3.0
+spmd-types==0.2.3
+torch-checkpointing==0.1.0
+tyro==1.0.16
+docstring-parser==0.18.0
+typeguard==4.6.0
+EOF
+
+RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
+        --target /tmp/verl-sail-veomni-transformers -r /opt/verl-env/veomni.txt && \
+    PYTHONPATH=/tmp/verl-sail-veomni-transformers python -c 'from importlib.metadata import version; assert version("veomni") == "0.1.12" and version("huggingface-hub") == "1.33.0" and version("torchtitan") == "0.3.0"'
+
 # =====================================================================
 # Step 4: Install the official 0.10.0 source distribution from FlyTiger
 # =====================================================================
@@ -258,7 +287,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--device", action="store_true", help="also run a PPU tensor and import test")
 args = parser.parse_args()
 root = Path("/opt/verl-env")
-pins = {"verl": "0.10.0", "ray": "2.55.1", "tokenizers": "0.23.3"}
+pins = {"liger-kernel": "0.8.4", "verl": "0.10.0", "ray": "2.55.1", "tokenizers": "0.23.3"}
 for filename in ("constraints.txt", "training.txt"):
     for line in (root / filename).read_text().splitlines():
         name, expected = line.split("==")
@@ -295,6 +324,7 @@ import numpy as np
 import torch
 import verl
 from datasets import Dataset
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
 from cupy.cuda.nccl import NcclCommunicator, get_build_version, get_version, groupEnd, groupStart
 
 if torch.from_numpy(np.arange(4, dtype=np.float32)).sum().item() != 6:
