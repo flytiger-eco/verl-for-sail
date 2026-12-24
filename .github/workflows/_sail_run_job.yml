@@ -1044,6 +1044,11 @@ jobs:
                 ;;
               e2e_ppo_trainer_megatron_sglang.yml|e2e_ppo_trainer_megatron_sglang_2.yml)
                 export NUM_GPUS=8
+                if [[ "$SAIL_WORKFLOW" == e2e_ppo_trainer_megatron_sglang.yml ]]; then
+                  # Match the vLLM image's VML limit for TaskRunner's CPU torch.exp.
+                  export MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1
+                  export PYTHONFAULTHANDLER=1
+                fi
                 ;;
               e2e_v1_separate_async_opd.yml)
                 export TORCHINDUCTOR_COMPILE_THREADS=1
