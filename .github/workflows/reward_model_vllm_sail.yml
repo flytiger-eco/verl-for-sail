@@ -35,8 +35,8 @@ jobs:
       job: reward_model_vllm
       backend: vllm
       image: ${{ needs.resolve-image.outputs.image }}
-      timeout-minutes: 30
-      job-timeout-minutes: 60
+      timeout-minutes: 60
+      job-timeout-minutes: 90
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
       PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

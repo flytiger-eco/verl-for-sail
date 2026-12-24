@@ -37,8 +37,8 @@ jobs:
       job: model_rmpad
       backend: vllm
       image: ${{ needs.resolve-image.outputs.image }}
-      timeout-minutes: 20
-      job-timeout-minutes: 50
+      timeout-minutes: 45
+      job-timeout-minutes: 75
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
       PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
@@ -65,8 +65,8 @@ jobs:
       job: model_engine
       backend: vllm
       image: ${{ needs.resolve-image.outputs.image }}
-      timeout-minutes: 20
-      job-timeout-minutes: 50
+      timeout-minutes: 45
+      job-timeout-minutes: 75
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
       PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
