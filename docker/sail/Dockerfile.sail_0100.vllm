@@ -24,9 +24,7 @@ WORKDIR /opt
 # This index also mirrors the generic Python dependencies used below.
 # VERL_USE_UV=0 keeps example scripts and Ray workers in the base environment.
 # A missing pin must fail the build. Never mix PPU and upstream CUDA wheels.
-# Avoid a first-call MKL VML crash in TaskRunner's CPU torch.exp.
 ENV VIRTUAL_ENV=/opt/vllm/.venv \
-    MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1 \
     VERL_USE_UV=0 \
     PATH=/opt/vllm/.venv/bin:${PATH} \
     PIP_CONFIG_FILE=/dev/null \
@@ -253,6 +251,10 @@ RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
         --target /tmp/verl-sail-veomni-transformers -r /opt/verl-env/veomni.txt && \
     PYTHONPATH=/tmp/verl-sail-veomni-transformers python -c 'from importlib.metadata import version; assert version("veomni") == "0.1.12" and version("huggingface-hub") == "1.33.0" and version("torchtitan") == "0.3.0"'
 
+# Keep the libmkl_*.so.1 ABI used by PPU PyTorch and avoid the 2021.1.1 CPU torch.exp crash.
+RUN /usr/local/bin/python -m pip install --no-cache-dir --no-index --no-deps --upgrade \
+    'https://files.pythonhosted.org/packages/68/08/e5fe13998ed4c08300cea8cd14e249bf17340b1dd6f5b859ed00d3914125/mkl-2021.4.0-py2.py3-none-manylinux1_x86_64.whl#sha256=398dbf2b0d12acaf54117a5210e8f191827f373d362d796091d161f610c1ebfb'
+
 # =====================================================================
 # Step 4: Install the official 0.10.0 source distribution from FlyTiger
 # =====================================================================
@@ -287,7 +289,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--device", action="store_true", help="also run a PPU tensor and import test")
 args = parser.parse_args()
 root = Path("/opt/verl-env")
-pins = {"liger-kernel": "0.8.4", "verl": "0.10.0", "ray": "2.55.1", "tokenizers": "0.23.3"}
+pins = {"mkl": "2021.4.0", "liger-kernel": "0.8.4", "verl": "0.10.0", "ray": "2.55.1", "tokenizers": "0.23.3"}
 for filename in ("constraints.txt", "training.txt"):
     for line in (root / filename).read_text().splitlines():
         name, expected = line.split("==")

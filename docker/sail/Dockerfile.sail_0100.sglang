@@ -24,7 +24,7 @@ WORKDIR /opt
 # Step 1: Environment configuration and system dependencies
 # =====================================================================
 
-# Use the Flytiger index for all packages except the two hash-locked wheels below.
+# Use the Flytiger index for all packages except the hash-locked wheels below.
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_CONFIG_FILE=/dev/null \
     PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
@@ -477,6 +477,10 @@ RUN python -m pip install --no-deps --timeout 600 --retries 10 \
     sqlalchemy==2.1.10 \
     sqlparse==0.6.1
 
+# Keep the libmkl_*.so.1 ABI used by PPU PyTorch and avoid the 2021.1.1 CPU torch.exp crash.
+RUN /usr/local/bin/python -m pip install --no-cache-dir --no-index --no-deps --upgrade \
+    'https://files.pythonhosted.org/packages/68/08/e5fe13998ed4c08300cea8cd14e249bf17340b1dd6f5b859ed00d3914125/mkl-2021.4.0-py2.py3-none-manylinux1_x86_64.whl#sha256=398dbf2b0d12acaf54117a5210e8f191827f373d362d796091d161f610c1ebfb'
+
 # =====================================================================
 # Step 6: Install verl v0.10.0 from this branch
 # =====================================================================
@@ -518,6 +522,7 @@ expected = {
     "flash-linear-attention": "0.5.2",
     "transformers": "5.18.0",
     "tokenizers": "0.23.3",
+    "mkl": "2021.4.0",
     "torch": "2.13.0",
     "torchaudio": "2.11.0",
     "torchao": "0.17.0",
