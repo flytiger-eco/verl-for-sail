@@ -1,0 +1,85 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_v1_separate_async_opd_sail
+
+on:
+  workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Enable extra collective tracing and stack snapshots for OPD
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/**"
+      - "verl/trainer/distillation/**"
+      - "verl/trainer/config/**"
+      - "verl/experimental/agent_loop/**"
+      - "verl/experimental/teacher_loop/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/models/**"
+      - "verl/single_controller/**"
+      - "verl/workers/**"
+      - "verl/utils/dataset/**"
+      - "verl/workers/engine/megatron/utils/**"
+      - "verl/protocol.py"
+      - ".github/workflows/e2e_v1_separate_async_opd_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async_opd.sh"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+  pull_request:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/**"
+      - "verl/trainer/distillation/**"
+      - "verl/trainer/config/**"
+      - "verl/experimental/agent_loop/**"
+      - "verl/experimental/teacher_loop/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/models/**"
+      - "verl/single_controller/**"
+      - "verl/workers/**"
+      - "verl/utils/dataset/**"
+      - "verl/workers/engine/megatron/utils/**"
+      - "verl/protocol.py"
+      - ".github/workflows/e2e_v1_separate_async_opd_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async_opd.sh"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_v1_separate_async_opd_megatron:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async_opd.yml
+      job: e2e_v1_separate_async_opd_megatron
+      diagnostics: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics || false }}
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

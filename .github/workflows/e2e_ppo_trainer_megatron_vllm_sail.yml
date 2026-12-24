@@ -1,0 +1,81 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_ppo_trainer_megatron_vllm_sail
+run-name: "Megatron-vLLM · worker profiling"
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "**/*.py"
+      - "!verl/workers/**/*dp_*.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
+      - "!verl/model_merger/fsdp_model_merger.py"
+  pull_request:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "**/*.py"
+      - "!docker/**"
+      - "!**/*.md"
+      - "!docs/**"
+      - "!examples/**"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "!verl/workers/**/*dp_*.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
+      - "!verl/model_merger/fsdp_model_merger.py"
+      - ".github/workflows/e2e_ppo_trainer_megatron_vllm_sail.yml"
+      - "examples/data_preprocess/gsm8k.py"
+      - "examples/data_preprocess/geo3k.py"
+      - "tests/special_e2e/run_ppo_trainer_megatron.sh"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/config/ppo_megatron_trainer.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_ppo_trainer_megatron-deepseek:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_ppo_trainer_megatron_vllm.yml
+      job: e2e_ppo_trainer_megatron-deepseek
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 90
+      job-timeout-minutes: 120
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+  e2e_ppo_trainer_megatron-qwen3:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_ppo_trainer_megatron_vllm.yml
+      job: e2e_ppo_trainer_megatron-qwen3
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 90
+      job-timeout-minutes: 120
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

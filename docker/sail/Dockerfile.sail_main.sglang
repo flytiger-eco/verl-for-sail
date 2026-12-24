@@ -1,0 +1,466 @@
+# syntax=docker/dockerfile:1
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+# VERL main PPU Docker Image (Megatron-Core 0.19.0 actor + SGLang 1.0.0 rollout)
+#
+# Build from the repository root on Linux x86_64 with BuildKit enabled
+#   docker build -f docker/sail/Dockerfile.sail_main.sglang -t verl-ppu-sglang:main .
+
+# FlyTiger SGLang release/v1.0.0 runtime, including its matched PPU kernels.
+ARG BASE_IMAGE=ghcr.io/flytiger-eco/sglang-ppu@sha256:7a61682c93975c3a78ed6767a737a515ed3644bf7b671666137a45d33a1ef458
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="verl-sail-sglang"
+LABEL org.opencontainers.image.description="verl main SAIL image with Megatron-Core 0.19.0 and SGLang 1.0.0 on PPU SDK 2.2.2"
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /opt
+
+# =====================================================================
+# Step 1: Environment configuration and system dependencies
+# =====================================================================
+
+# Use the Flytiger index for all packages except the hash-locked wheels below.
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_CONFIG_FILE=/dev/null \
+    PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple \
+    PIP_EXTRA_INDEX_URL="" \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=600 \
+    PIP_ROOT_USER_ACTION=ignore \
+    VERL_USE_UV=0 \
+    LD_LIBRARY_PATH=/usr/local/PPU_SDK/CUDA_SDK/lib64:/usr/local/PPU_SDK/lib:${LD_LIBRARY_PATH}
+
+# Use the Aliyun Ubuntu mirror. PPU package installers use wget to fetch wheels.
+RUN sed -i \
+        -e 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' \
+        -e 's|http://security.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' \
+        /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python-is-python3 \
+        build-essential \
+        ca-certificates \
+        curl \
+        git \
+        wget \
+        libibverbs-dev \
+        libnuma-dev \
+        libopenmpi-dev \
+        libssl-dev \
+        patchelf \
+        pkg-config \
+        protobuf-compiler \
+        protobuf-compiler-grpc \
+    && if [ -e /usr/lib/$(uname -m)-linux-gnu/libmlx5.so.1 ]; then \
+        ln -sf /usr/lib/$(uname -m)-linux-gnu/libmlx5.so.1 \
+               /usr/lib/$(uname -m)-linux-gnu/libmlx5.so; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# =====================================================================
+# Step 2: PPU Python dependencies
+# =====================================================================
+
+# Reuse SGLang's native stack and add the training dependencies for CPython 3.12.
+# Pin the PPU builds explicitly to keep the native packages compatible with the SDK.
+COPY <<'EOF' /opt/verl/requirements-ppu.txt
+absl-py==2.4.0
+apex==24.4.1+v0.1.0.ppu2.2.0
+accelerate==1.14.0
+aiobotocore==3.10.0
+aiohappyeyeballs==2.6.2
+aiohttp==3.14.5
+aiohttp-cors==0.8.1
+aioitertools==0.13.0
+aiosignal==1.4.0
+airportsdata==20260315
+annotated-doc==0.0.4
+annotated-types==0.7.0
+anthropic==0.109.1
+antlr4-python3-runtime==4.9.3
+anyio==4.13.0
+apache-tvm-ffi==0.1.11
+asttokens==3.0.1
+attrs==26.1.0
+av==17.1.0
+blobfile==3.0.0
+botocore==1.43.117
+braceexpand==0.1.7
+bracex==3.0.1
+build==1.5.0
+cachetools==7.1.4
+certifi==2026.10.23
+cffi==2.0.0
+charset-normalizer==3.4.7
+click==8.5.0
+cloudpickle==3.1.2
+codetiming==1.4.0
+colorful==0.5.8
+compressed-tensors==0.18.0
+contourpy==1.3.3
+cryptography==49.0.0
+cuda-core==0.3.1+v0.1.0.ppu2.2.0
+cuda-pathfinder==1.5.5
+# Ray Collective needs NcclCommunicator, missing from the base image's CuPy 14.
+cupy==13.6.0+v0.1.0.ppu2.1.1
+cycler==0.12.1
+cython==3.3.0
+datasets==5.2.0
+decorator==5.3.1
+deprecation==2.1.0
+dill==0.4.1
+diskcache==5.6.3
+distlib==0.4.3
+distro==1.9.0
+docstring-parser==0.18.0
+easydict==1.13
+einops==0.8.2
+executing==2.2.1
+fastapi==0.137.0
+fastrlock==0.8.4
+filelock==4.2.12
+filetype==1.2.0
+fla-core==0.5.2+v0.1.0.ppu2.2.1
+flash-linear-attention==0.5.2+v0.1.0.ppu2.2.1
+fonttools==4.63.0
+frozenlist==1.8.0
+fsspec==2026.4.0
+gguf==0.19.0
+gitdb==4.0.12
+gitpython==3.1.50
+google-api-core==2.31.0
+google-auth==2.54.0
+googleapis-common-protos==1.75.0
+grpcio==1.81.1
+grpcio-health-checking==1.81.1
+grpcio-reflection==1.81.1
+h11==0.16.0
+hf-xet==1.6.0
+httpcore==1.0.9
+httpcore2==2.16.0
+httpx==0.28.1
+httpx2==2.16.0
+huggingface-hub==2.4.0
+humming-kernels==0.1.12
+hydra-core==1.3.3
+idna==3.18
+importlib-metadata==9.0.0
+iniconfig==2.3.0
+interegular==0.3.3
+ipython==9.14.1
+ipython-pygments-lexers==1.1.1
+jedi==0.20.0
+jinja2==3.1.6
+jiter==0.15.0
+jmespath==1.1.0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+kernels==0.14.1
+kernels-data==0.16.2
+kiwisolver==1.5.0
+lark==1.2.2
+# The PPU wheel omits ops.experimental. Use the complete wheel from uv.lock.
+liger-kernel @ https://files.pythonhosted.org/packages/da/82/0aaa4d689e33962c0ce7a740b874b6cb1646dc4e8c77ef6cd93d9621f405/liger_kernel-0.8.6-py3-none-any.whl#sha256=6e7153a0efdca904780cc96c50ef3a8267736fb374c9f0ac7a353f522d3e0217
+llguidance==1.7.6
+llvmlite==0.47.0
+loguru==0.7.3
+lxml==6.1.1
+markdown==3.10.2
+markdown-it-py==4.2.0
+markupsafe==3.0.3
+mathruler==0.1.0
+matplotlib==3.11.0
+matplotlib-inline==0.2.2
+mdurl==0.1.2
+megatron-bridge==0.6.2
+megatron-core==0.19.0+v0.1.0.ppu2.2.0
+megatron-energon==7.4.1
+mfusepy==3.1.1
+mistral-common==1.13.1
+ml-dtypes==0.5.4
+modelscope==1.37.1
+mpmath==1.3.0
+msgpack==1.2.0
+msgspec==0.21.1
+multi-storage-client==1.5.0
+multidict==7.2.1
+multiprocess==0.70.19
+nccl4py==0.5.0
+nest-asyncio==1.6.0
+networkx==3.6.1
+ninja==1.13.0
+# The PPU build targets the NumPy 1.x ABI. Use the NumPy 2 compatible wheel from uv.lock.
+numba @ https://files.pythonhosted.org/packages/69/47/a415af0283e4db0398104c6d1c11c9861a98dc67a7aa442a7769ed5d6196/numba-0.65.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=52bc6f3ceb8fcaff9b2ae26b4c6b1e9fee39db8d355534c0fe4f39a901246b84
+numpy==2.4.6
+nvdlfw-inspect==0.2.2
+nvidia-cudnn-frontend==1.31.0
+nvidia-cutlass-dsl==4.6.2
+nvidia-cutlass-dsl-libs-base==4.6.2
+nvidia-cutlass-dsl-libs-core==4.6.2
+nvidia-cutlass-dsl-libs-cu12==4.6.2
+nvidia-mathdx==25.6.0
+nvidia-ml-py==13.610.43
+nvidia-modelopt==0.47.0+v0.1.0.ppu2.2.1
+nvtx==0.2.15
+omegaconf==2.3.1
+onnx==1.21.0
+onnx-ir==0.2.1
+onnxscript==0.7.0
+openai==2.6.1
+openai-harmony==0.0.4
+opencensus==0.11.4
+opencensus-context==0.1.3
+opentelemetry-api==1.45.2
+opentelemetry-exporter-prometheus==0.66b2
+opentelemetry-proto==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-semantic-conventions==0.66b2
+orjson==3.11.9
+outlines==0.1.11
+outlines-core==0.1.26
+packaging==25.0
+pandas==3.0.3
+parso==0.8.7
+partial-json-parser==0.2.1.1.post7
+peft==0.19.1
+pexpect==4.9.0
+pillow==13.0.0
+platformdirs==4.10.0
+pluggy==1.6.0
+prettytable==3.18.0
+prometheus-client==0.25.0
+prompt-toolkit==3.0.52
+propcache==0.5.2
+proto-plus==1.28.0
+protobuf==6.33.6
+psutil==7.2.2
+ptyprocess==0.7.0
+pulp==3.3.2
+pure-eval==0.2.3
+py-spy==0.4.2
+pyarrow==24.0.0
+pyasn1==0.6.3
+pyasn1-modules==0.4.2
+pybase64==1.4.3
+pybind11==3.0.4
+pycountry==26.2.16
+pycparser==3.0
+pycryptodomex==3.23.0
+pydantic==2.13.4
+pydantic-core==2.46.4
+pydantic-extra-types==2.11.1
+pygments==2.20.0
+pylatexenc==2.10
+pyparsing==3.3.2
+pyproject-hooks==1.2.0
+pyroute2==0.9.7
+pytest==9.1.0
+pytest-asyncio==1.4.0
+pytest-rerunfailures==16.3
+python-dateutil==2.9.0.post0
+python-discovery==1.9.6
+python-multipart==0.0.32
+pyvers==0.2.3
+pyyaml==6.0.3
+pyzmq==27.1.0
+quack-kernels==0.6.4
+qwen-vl-utils==0.0.14
+rapidyaml==0.15.2
+# The base image's Ray 2.31.0 assigns the same PPU to multiple ranks in a placement group.
+ray[default]==2.55.1
+referencing==0.37.0
+regex==2026.5.9
+requests==2.34.2
+rich==15.0.0
+rpds-py==2026.5.1
+s3fs==2026.4.0
+safetensors==0.8.0
+scipy==1.17.1
+sentencepiece==0.2.1
+sentry-sdk==2.62.0
+setproctitle==1.3.7
+setuptools==80.10.2
+shellingham==1.5.4
+six==1.17.0
+smart-open==7.6.1
+smg-grpc-proto==0.4.20
+smg-grpc-servicer==0.12.0
+smmap==5.0.3
+sniffio==1.3.1
+soundfile==0.13.1
+stack-data==0.6.3
+starlette==1.3.1
+sympy==1.14.0
+tabulate==0.10.0
+tensorboard==2.20.0
+tensorboard-data-server==0.7.2
+tensordict==0.14.3
+tiktoken==0.13.0
+timm==1.0.16
+tokenizers==0.23.3
+tokenspeed-mla==0.1.8
+tomlkit==0.15.1
+torch-c-dlpack-ext==0.1.5
+torchdata==0.11.0+v0.1.0.ppu2.2.0
+tqdm==4.68.2
+traitlets==5.15.1
+transferqueue==0.1.12
+transformer-engine==2.18.0+v0.2.0.ppu2.2.0
+transformers==5.24.1
+trl==0.27.0
+truststore==0.10.5
+typer==0.25.1
+typing-extensions==4.15.0
+typing-inspection==0.4.2
+tzdata==2025.3
+urllib3==2.7.0
+uvicorn==0.49.0
+uvloop==0.22.1
+virtualenv==21.14.5
+wandb==0.27.2
+watchfiles==1.2.0
+wcmatch==10.2.1
+wcwidth==0.8.1
+webdataset==1.0.2
+werkzeug==3.1.8
+wrapt==2.2.1
+xattr==1.3.0
+xxhash==3.7.0
+yarl==1.25.1
+z3-solver==4.15.4.0
+zipp==4.1.0
+zstandard==0.25.0
+scikit-learn==1.7.2
+joblib==1.5.3
+EOF
+
+# PPU package installers need access to the base image's torch and PPU SDK.
+# Retry the install up to three times if a large wheel download times out.
+RUN set -eux; \
+    for attempt in 1 2 3; do \
+        if python -m pip install --no-deps --no-build-isolation \
+                --timeout 600 --retries 10 -r /opt/verl/requirements-ppu.txt; then \
+            break; \
+        fi; \
+        echo "pip install attempt ${attempt} failed"; \
+        if [ "${attempt}" = "3" ]; then exit 1; fi; \
+    done
+
+# =====================================================================
+# Step 3: MLflow and its dependencies
+# =====================================================================
+
+# MLflow is outside the verl lock. Pin its dependencies separately to preserve
+# pandas 3.0.3 and cryptography 49.0.0 from the main dependency set.
+RUN python -m pip install --no-deps --timeout 600 --retries 10 \
+    mlflow==3.18.0 \
+    mlflow-skinny==3.18.0 \
+    mlflow-tracing==3.18.0 \
+    alembic==1.20.1 \
+    blinker==1.9.0 \
+    databricks-sdk==0.172.0 \
+    docker==7.2.0 \
+    flask==3.1.3 \
+    flask-cors==6.0.5 \
+    graphene==3.4.3 \
+    graphql-core==3.2.14 \
+    graphql-relay==3.2.0 \
+    gunicorn==26.2.0 \
+    huey==3.5.4 \
+    itsdangerous==2.2.0 \
+    mako==1.4.3 \
+    skops==0.16.0 \
+    sqlalchemy==2.1.10 \
+    sqlparse==0.6.1
+
+# Keep the libmkl_*.so.1 ABI used by PPU PyTorch and avoid the 2021.1.1 CPU torch.exp crash.
+RUN python3 -m pip install --no-cache-dir --no-index --no-deps --upgrade \
+    'https://files.pythonhosted.org/packages/68/08/e5fe13998ed4c08300cea8cd14e249bf17340b1dd6f5b859ed00d3914125/mkl-2021.4.0-py2.py3-none-manylinux1_x86_64.whl#sha256=398dbf2b0d12acaf54117a5210e8f191827f373d362d796091d161f610c1ebfb'
+
+# =====================================================================
+# Step 4: Install verl from this branch
+# =====================================================================
+
+# Keep local source changes independent of the cached dependency layers.
+COPY pyproject.toml setup.py README.md LICENSE Notice.txt uv.lock /opt/verl/
+COPY verl /opt/verl/verl
+RUN python -m pip install --no-index --no-deps --no-build-isolation -e /opt/verl
+
+COPY examples /opt/verl/examples
+COPY scripts /opt/verl/scripts
+
+# =====================================================================
+# Final guard: Verify package versions and imports
+# =====================================================================
+
+RUN python - <<'PY'
+from importlib.metadata import version
+from importlib.util import find_spec
+from pathlib import Path
+
+from packaging.version import Version
+
+expected = {
+    "verl": str(Version(Path("/opt/verl/verl/version/version").read_text().strip())),
+    "datasets": "5.2.0",
+    "pyarrow": "24.0.0",
+    "ray": "2.55.1",
+    "cupy": "13.6.0+v0.1.0.ppu2.1.1",
+    "fastrlock": "0.8.4",
+    "liger-kernel": "0.8.6",
+    "numba": "0.65.1",
+    "sglang": "1.0.0",
+    "sglang-kernel": "0.4.11",
+    "megatron-core": "0.19.0",
+    "megatron-bridge": "0.6.2",
+    "transformer-engine": "2.18.0",
+    "deep-ep": "2.3.0",
+    "flash-attn": "2.8.2",
+    "flash-linear-attention": "0.5.2",
+    "transformers": "5.24.1",
+    "tensordict": "0.14.3",
+    "tokenizers": "0.23.3",
+    "mkl": "2021.4.0",
+    "torch": "2.13.0",
+    "torchaudio": "2.11.0",
+    "torchao": "0.17.0",
+}
+versions = []
+for name, prefix in expected.items():
+    actual = version(name)
+    if name in {"verl", "cupy", "liger-kernel", "numba"}:
+        assert actual == prefix, (name, actual, prefix)
+    else:
+        assert actual.split("+", 1)[0] == prefix, (name, actual, prefix)
+    versions.append(f"{name}=={actual}")
+    print(versions[-1])
+
+assert find_spec("torchao") is not None, "torchao is required for torchao.optim"
+assert Version(version("torchao")) >= Version("0.16.0"), "PEFT 0.19.1 requires torchao >= 0.16.0"
+
+import verl, sglang, megatron.core, transformer_engine.pytorch
+import deep_ep, flash_attn, fla, cupy, apex
+import modelopt
+from cupy.cuda.nccl import NcclCommunicator
+from numba import njit
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+from verl.workers.rollout.sglang.http_server_engine import HttpServerAdapter
+
+assert not HttpServerAdapter.__abstractmethods__, HttpServerAdapter.__abstractmethods__
+assert callable(HttpServerAdapter.begin_weight_update) and callable(HttpServerAdapter.end_weight_update)
+print("SGLang explicit weight update interface verified")
+
+# Exercise the same Parquet writer as the GSM8K and Geometry3K preprocessors.
+from io import BytesIO
+from datasets import Dataset
+
+buffer = BytesIO()
+Dataset.from_dict({"prompt": ["smoke test"]}).to_parquet(buffer)
+assert buffer.getvalue().startswith(b"PAR1")
+
+Path("/opt/verl/versions.txt").write_text("\n".join(versions) + "\n")
+print("All component imports passed")
+PY
+
+WORKDIR /opt/verl

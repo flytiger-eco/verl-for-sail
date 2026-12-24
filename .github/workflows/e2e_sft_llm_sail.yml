@@ -1,0 +1,51 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_sft_llm_sail
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*, main-ci-test]
+  pull_request:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "**/*.py"
+      - "!examples/**"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "!verl/workers/**/megatron_*.py"
+      - ".github/workflows/e2e_sft_llm_sail.yml"
+      - "examples/data_preprocess/gsm8k.py"
+      - "tests/special_e2e/sft/**"
+      - "verl/trainer/sft_trainer*.py"
+      - "verl/trainer/config/sft_trainer_engine.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_sft_llm:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_sft_llm.yml
+      job: e2e_sft_llm
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}

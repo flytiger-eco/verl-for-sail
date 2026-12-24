@@ -1,0 +1,86 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: e2e_v1_separate_async_sail
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "**/*.py"
+      - "!**/*.md"
+      - "!**/*.sh"
+      - "!examples/*trainer*"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/config/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/workers/rollout/**"
+      - ".github/workflows/e2e_v1_separate_async_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async.sh"
+      - "examples/data_preprocess/gsm8k.py"
+  pull_request:
+    branches: [main, v0.*, main-ci-test]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "**/*.py"
+      - "!**/*.md"
+      - "!**/*.sh"
+      - "!examples/**"
+      - "!tests/**"
+      - "!verl/trainer/main_*.py"
+      - "verl/trainer/main_ppo.py"
+      - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/config/**"
+      - "verl/checkpoint_engine/**"
+      - "verl/workers/rollout/**"
+      - ".github/workflows/e2e_v1_separate_async_sail.yml"
+      - "tests/special_e2e/run_v1_separate_async.sh"
+      - "examples/data_preprocess/gsm8k.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+  e2e_v1_separate_async_fsdp2:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async.yml
+      job: e2e_v1_separate_async_fsdp2
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+  e2e_v1_separate_async_megatron:
+    needs: [resolve-image, e2e_v1_separate_async_fsdp2]
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: e2e_v1_separate_async.yml
+      job: e2e_v1_separate_async_megatron
+      backend: vllm
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
