@@ -3,38 +3,11 @@
 name: Build verl SGLang Image
 
 on:
+  # Check the full diff in the job. Event path filters only inspect 300 files.
   pull_request:
     branches: [main, v0.*]
-    paths:
-      - "docker/sail/Dockerfile.sail_main.sglang"
-      - ".github/workflows/docker-build-sail-sglang.yml"
-      # Source files copied into the image; rebuild on source-only changes too
-      # so the rolling branch image does not go stale.
-      - "verl/**"
-      - "examples/**"
-      - "scripts/**"
-      - "pyproject.toml"
-      - "setup.py"
-      - "README.md"
-      - "LICENSE"
-      - "Notice.txt"
-      - "uv.lock"
   push:
     branches: [main, v0.*]
-    paths:
-      - "docker/sail/Dockerfile.sail_main.sglang"
-      - ".github/workflows/docker-build-sail-sglang.yml"
-      # Source files copied into the image; rebuild on source-only changes too
-      # so the rolling branch image does not go stale.
-      - "verl/**"
-      - "examples/**"
-      - "scripts/**"
-      - "pyproject.toml"
-      - "setup.py"
-      - "README.md"
-      - "LICENSE"
-      - "Notice.txt"
-      - "uv.lock"
   workflow_dispatch:
     inputs:
       base_image:
@@ -53,7 +26,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -65,21 +38,23 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      BASE_REGISTRY_USERNAME: ${{ secrets.BASE_REGISTRY_USERNAME }}
-      BASE_REGISTRY_PASSWORD: ${{ secrets.BASE_REGISTRY_PASSWORD }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      # Release branches may not have this backend yet.
-      - name: Check Dockerfile presence
-        id: has_dockerfile
-        run: echo "exists=$(test -f docker/sail/Dockerfile.sail_main.sglang && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Check Sail image inputs
+        id: inputs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash .github/scripts/sail_image_inputs.sh sglang
 
       - name: Free disk space
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -87,11 +62,11 @@ jobs:
           df -h /
 
       - name: Set up Docker Buildx
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
         uses: docker/setup-buildx-action@v3
 
       - name: Resolve image tag and build args
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
         id: meta
         env:
           INPUT_PUSH: ${{ inputs.push }}
@@ -149,7 +124,10 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Login to base image registry
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && env.BASE_REGISTRY_USERNAME != '' && env.BASE_REGISTRY_PASSWORD != '' }}
+        env:
+          BASE_REGISTRY_USERNAME: ${{ secrets.BASE_REGISTRY_USERNAME }}
+          BASE_REGISTRY_PASSWORD: ${{ secrets.BASE_REGISTRY_PASSWORD }}
+        if: ${{ steps.inputs.outputs.decision == 'build' && env.BASE_REGISTRY_USERNAME != '' && env.BASE_REGISTRY_PASSWORD != '' }}
         uses: docker/login-action@v3
         with:
           registry: pkg.flytiger-eco.com
@@ -157,7 +135,7 @@ jobs:
           password: ${{ env.BASE_REGISTRY_PASSWORD }}
 
       - name: Login to GHCR
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -165,7 +143,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build verl-for-sail SGLang image
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -186,7 +164,8 @@ jobs:
         id: publication
         uses: actions/github-script@v7
         env:
-          PUBLISHED: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+          REUSE: ${{ steps.inputs.outputs.decision == 'reuse' }}
+          PUBLISHED: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
           IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         with:
@@ -199,7 +178,7 @@ jobs:
               : null;
             fs.writeFileSync(
               path.join(process.env.RUNNER_TEMP, 'verl-sail-sglang-image-publication.json'),
-              JSON.stringify({ published, image }),
+              JSON.stringify({ published, image, reuse: process.env.REUSE === 'true' }),
             );
 
       - name: Upload image publication
@@ -210,13 +189,13 @@ jobs:
           if-no-files-found: error
 
       - name: Show image info
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push != 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push != 'true' }}
         run: |
           docker images
           docker inspect "${{ steps.meta.outputs.image_tag }}" --format '{{.Id}} {{.Size}} bytes'
 
       - name: Show pushed image
-        if: ${{ steps.has_dockerfile.outputs.exists == 'true' && steps.meta.outputs.push == 'true' }}
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
         run: |
           echo "Pushed image tags:"
           echo "${{ steps.meta.outputs.tags }}"

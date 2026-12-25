@@ -105,7 +105,7 @@ jobs:
             const publicationName = `verl-sail-${backend}-image-publication`;
             const workflow = { ...context.repo, workflow_id: `docker-build-sail-${backend}.yml`, per_page: 100 };
 
-            async function publishedImage(run) {
+            async function readPublication(run) {
               const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
                 ...context.repo, run_id: run.id, per_page: 100,
               });
@@ -126,12 +126,14 @@ jobs:
               } finally {
                 fs.rmSync(dir, { recursive: true, force: true });
               }
-              if (publication.published !== true) return null;
+              if (publication.published !== true) {
+                return publication.published === false && publication.reuse === true ? { reuse: true } : null;
+              }
               if (typeof publication.image !== 'string' ||
                   !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(publication.image)) {
                 throw new Error(`invalid published image reference in build ${run.id}`);
               }
-              return publication.image;
+              return { image: publication.image };
             }
 
             const testSha = isPR ? headSha : eventSha;
@@ -148,44 +150,19 @@ jobs:
                 for (const run of runs) {
                   if (!['push', 'workflow_dispatch'].includes(run.event) ||
                       run.head_repository?.full_name !== baseRepo) continue;
-                  const image = await publishedImage(run);
+                  const { image } = (await readPublication(run)) || {};
                   if (!image) continue;
                   core.setOutput('image', image);
                   core.info('using published image from build ' + run.id + ': ' + image);
-                  return true;
+                  return;
                 }
               }
-              return false;
+              core.setFailed('No published image for the target branch. Run the matching Sail image build first.');
             }
 
-            // Keep these inputs in sync with the two docker-build-sail workflows.
-            let requireNewImage = false;
-            if (eventName === 'push' || isPR) {
-              const before = isPR ? context.payload.pull_request.base.sha : context.payload.before;
-              if (!before || /^0+$/.test(before)) {
-                requireNewImage = true;
-              } else {
-                const { data } = await github.rest.repos.compareCommitsWithBasehead({
-                  ...context.repo, basehead: `${before}...${testSha}`,
-                });
-                const dockerfile = `docker/sail/Dockerfile.sail_main.${backend}`;
-                // GitHub returns at most 300 files. A full list may hide an image input.
-                requireNewImage = !Array.isArray(data.files) || data.files.length >= 300 ||
-                  data.files.some(({ filename, previous_filename }) =>
-                    [filename, previous_filename].some(path => path && (
-                      path === dockerfile ||
-                      path === '.github/workflows/docker-build-sail-' + backend + '.yml' ||
-                      /^(verl|examples|scripts)\//.test(path) ||
-                      ['pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'Notice.txt', 'uv.lock'].includes(path)
-                    )));
-              }
-            }
-            if (!requireNewImage) {
-              if (!(await usePublished())) {
-                core.setFailed('No published image for the target branch. Run the matching Sail image build first.');
-              }
-              return;
-            }
+            // Push and PR builds publish the decision from their full Git diff.
+            // Manual and scheduled tests use an existing branch publication.
+            if (eventName !== 'push' && !isPR) return usePublished();
 
             let build = null;
             for (let i = 0; i < 20 && !build; i++) {
@@ -217,11 +194,12 @@ jobs:
                 core.setFailed(`image build ended ${build.conclusion}; tests cannot run`);
                 return;
               }
-              const image = await publishedImage(build);
+              const { image, reuse } = (await readPublication(build)) || {};
+              if (reuse) return usePublished();
               if (image) {
                 core.setOutput('image', image);
                 core.info(`image build published ${image}`);
                 return;
               }
             }
-            core.setFailed('No published ' + backend + ' image for build input change at ' + testSha);
+            core.setFailed('No valid ' + backend + ' image publication for ' + testSha);
