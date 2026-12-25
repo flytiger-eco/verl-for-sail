@@ -18,6 +18,14 @@ inputs=(
     .github/scripts/sail_image_inputs.sh
     verl examples scripts pyproject.toml setup.py README.md LICENSE Notice.txt uv.lock
 )
+
+# Top-level directory entries identify their entire subtrees, even in a shallow checkout.
+fingerprint=$(git -c safe.directory="$PWD" ls-tree -z HEAD -- "${inputs[@]}" | sha256sum)
+echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+if [[ "${2:-}" == --fingerprint-only ]]; then
+    exit 0
+fi
+
 # Always build on dispatch, new branches, and unavailable force-push bases.
 range=""
 case "$GITHUB_EVENT_NAME" in

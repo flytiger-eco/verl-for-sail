@@ -1,6 +1,7 @@
 # Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
 
 name: Build verl SGLang Image
+run-name: Build verl SGLang Image at ${{ github.sha }}
 
 on:
   # Check the full diff in the job. Event path filters only inspect 300 files.
@@ -184,7 +185,7 @@ jobs:
       - name: Upload image publication
         uses: actions/upload-artifact@v4
         with:
-          name: verl-sail-sglang-image-publication-${{ github.run_attempt }}
+          name: verl-sail-sglang-image-publication-${{ github.run_attempt }}-${{ github.sha }}-${{ steps.inputs.outputs.fingerprint }}
           path: ${{ runner.temp }}/verl-sail-sglang-image-publication.json
           if-no-files-found: error
 
