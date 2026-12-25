@@ -1,0 +1,150 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: nightly_sail
+run-name: "Sail nightly · ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 17 * * *'  # 01:17 Asia/Shanghai the following day
+
+permissions:
+  actions: read
+  contents: read
+
+# Keep scheduled and manual runs on the Zhenwu-M890 pool separate.
+concurrency:
+  group: sail-nightly-Zhenwu-M890
+  cancel-in-progress: false
+
+jobs:
+  image-vllm:
+    if: >-
+      github.repository == 'flytiger-eco/verl-for-sail' &&
+      github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: vllm
+
+  image-sglang:
+    if: >-
+      github.repository == 'flytiger-eco/verl-for-sail' &&
+      github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: sglang
+
+  vllm:
+    needs: image-vllm
+    if: needs.image-vllm.outputs.exists == 'true'
+    name: vllm · ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - label: Qwen3.5-2B · FSDP · GRPO, PPO, LoRA
+            workflow: e2e_ppo_trainer_megatron_vllm_2.yml
+            job: e2e_ppo_trainer_fsdp-qwen3_5-2b
+            cluster: 65
+            runner: 95
+          - label: Async OPD · Megatron
+            workflow: e2e_v1_separate_async_opd.yml
+            job: e2e_v1_separate_async_opd_megatron
+            cluster: 60
+            runner: 90
+          - label: Qwen3-0.6B · Megatron
+            workflow: e2e_ppo_trainer_megatron_vllm.yml
+            job: e2e_ppo_trainer_megatron-qwen3
+            cluster: 90
+            runner: 120
+          - label: MoE · small expert-parallel fixture
+            workflow: e2e_ppo_trainer_megatron_vllm_2.yml
+            job: e2e_ppo_trainer_megatron-moe-expert-parallel
+            cluster: 90
+            runner: 120
+
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: ${{ matrix.workflow }}
+      job: ${{ matrix.job }}
+      backend: vllm
+      image: ${{ needs.image-vllm.outputs.image }}
+      timeout-minutes: ${{ matrix.cluster }}
+      job-timeout-minutes: ${{ matrix.runner }}
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+
+  sglang:
+    needs: image-sglang
+    if: needs.image-sglang.outputs.exists == 'true'
+    name: sglang · ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - label: Qwen3.5-2B · FSDP · default, Torch, Triton
+            workflow: e2e_ppo_trainer_megatron_sglang_2.yml
+            job: e2e_ppo_trainer_fsdp-qwen3_5-2b
+            cluster: 60
+            runner: 90
+          - label: Agent loop · multimodal and continuous token
+            workflow: sgl.yml
+            job: sgl
+            cluster: 60
+            runner: 90
+          - label: Qwen3-0.6B · Megatron
+            workflow: e2e_ppo_trainer_megatron_sglang.yml
+            job: e2e_ppo_trainer_megatron-qwen3
+            cluster: 120
+            runner: 150
+          - label: DeepSeek · resume and Asight
+            workflow: e2e_ppo_trainer_megatron_sglang.yml
+            job: e2e_ppo_trainer_megatron-deepseek
+            cluster: 120
+            runner: 150
+
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: ${{ matrix.workflow }}
+      job: ${{ matrix.job }}
+      backend: sglang
+      image: ${{ needs.image-sglang.outputs.image }}
+      timeout-minutes: ${{ matrix.cluster }}
+      job-timeout-minutes: ${{ matrix.runner }}
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
+
+  summary:
+    if: >-
+      always() && !cancelled() && github.repository == 'flytiger-eco/verl-for-sail' &&
+      github.ref == 'refs/heads/main'
+    needs: [image-vllm, image-sglang, vllm, sglang]
+    runs-on: k8s-runner-group-cpu-flytiger
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the image and regression result for each available backend
+        shell: bash
+        env:
+          V_IMAGE: ${{ needs.image-vllm.outputs.image }}
+          S_IMAGE: ${{ needs.image-sglang.outputs.image }}
+          V_RESULT: ${{ needs.vllm.result }}
+          S_RESULT: ${{ needs.sglang.result }}
+        run: |
+          set -eu
+          {
+            echo "### Sail nightly · $GITHUB_SHA · attempt $GITHUB_RUN_ATTEMPT"
+            echo "| Backend | Image | Regression |"
+            echo "|---|---|---|"
+            echo "| vLLM | $V_IMAGE | $V_RESULT |"
+            echo "| SGLang | $S_IMAGE | $S_RESULT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ -n "$S_IMAGE" ]] || { echo "::error::No SGLang image was resolved"; exit 1; }
+          [[ "$S_RESULT" == success ]] || { echo "::error::SGLang regression ended $S_RESULT"; exit 1; }
+          [[ -n "$V_IMAGE" ]] || { echo "::error::No vLLM image was resolved"; exit 1; }
+          [[ "$V_RESULT" == success ]] || { echo "::error::vLLM regression ended $V_RESULT"; exit 1; }
