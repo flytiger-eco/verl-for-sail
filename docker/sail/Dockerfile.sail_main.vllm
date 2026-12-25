@@ -236,12 +236,12 @@ RUN python -m pip install --no-cache-dir --no-deps \
         'https://files.pythonhosted.org/packages/da/82/0aaa4d689e33962c0ce7a740b874b6cb1646dc4e8c77ef6cd93d9621f405/liger_kernel-0.8.6-py3-none-any.whl#sha256=6e7153a0efdca904780cc96c50ef3a8267736fb374c9f0ac7a353f522d3e0217'
 
 # Use the VeOmni revision from uv.lock without its conflicting datasets pin.
-# Isolate its Transformers 5.24.1 from the PPU vLLM 0.34 requirement (<5.23).
+# The VeOmni and SFT jobs override Transformers to 5.16.1. Keep their Hub
+# dependency separate from the default vLLM environment.
 COPY <<'EOF' /opt/verl-env/veomni.txt
-veomni @ https://codeload.github.com/ByteDance-Seed/VeOmni/tar.gz/963ca2bfdd6ca46db36f6640b040baba6bce2400#sha256=2d608e1735d506516f5f65cbee74370b237d57214c31bed19738723e253efe28
-transformers==5.24.1
-huggingface-hub==2.4.0
-safetensors==0.8.0
+veomni @ https://codeload.github.com/ByteDance-Seed/VeOmni/tar.gz/3336c403bc86e68927bbc1259571402333e0facb#sha256=b050d692fa13b460d131e47c7c8a1d0bb24ca1c099cea06a12cce9f8c507f73c
+transformers==5.16.1
+huggingface-hub==1.33.0
 blobfile==3.0.0
 lxml==6.1.1
 pycryptodomex==3.23.0
@@ -256,7 +256,7 @@ EOF
 
 RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation \
         --target /opt/verl-env/veomni -r /opt/verl-env/veomni.txt && \
-    PYTHONPATH=/opt/verl-env/veomni python -c 'from importlib.metadata import version; assert version("veomni") == "0.1.15" and version("transformers") == "5.24.1" and version("torchtitan") == "0.3.0"'
+    PYTHONPATH=/opt/verl-env/veomni python -c 'from importlib.metadata import version; assert version("veomni") == "0.1.12" and version("transformers") == "5.16.1" and version("huggingface-hub") == "1.33.0" and version("torchtitan") == "0.3.0"'
 
 # Keep the libmkl_*.so.1 ABI used by PPU PyTorch and avoid the 2021.1.1 CPU torch.exp crash.
 RUN /usr/local/bin/python -m pip install --no-cache-dir --no-index --no-deps --upgrade \

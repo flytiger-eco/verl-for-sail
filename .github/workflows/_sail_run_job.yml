@@ -134,9 +134,9 @@ jobs:
             python3 - <<'CHECK_VEOMNI' || exit "$?"
           import importlib.metadata as metadata
 
-          assert metadata.version("transformers") == "5.24.1"
-          assert metadata.version("veomni") == "0.1.15"
-          print("[veomni] Verified the versions required by verl main")
+          assert metadata.version("transformers") == "5.16.1"
+          assert metadata.version("veomni") == "0.1.12"
+          print("[veomni] Verified the versions required by the upstream jobs")
           CHECK_VEOMNI
           fi
           VEOMNI_ENV
@@ -1085,6 +1085,7 @@ jobs:
             RM = "Skywork/Skywork-Reward-V2-Llama-3.2-1B"
             QWEN_BASE = "Qwen/Qwen2.5-0.5B"
             QWEN_INSTRUCT = "Qwen/Qwen2.5-0.5B-Instruct"
+            MOE_DUMMY_SOURCE = "Qwen/Qwen3-30B-A3B-Instruct-2507"
             REWARD_MODELS = (QWEN_INSTRUCT, "Qwen/Qwen2.5-1.5B-Instruct", RM)
             # Explicit asset requirements fail closed when a new upstream job is introduced.
             JOB_MODELS = {
@@ -1097,7 +1098,7 @@ jobs:
                     "e2e_ppo_trainer_fsdp-qwen3_5-2b": ("Qwen/Qwen3.5-2B",),
                 },
                 "e2e_ppo_trainer_megatron_vllm_2.yml": {
-                    "e2e_ppo_trainer_megatron-moe-expert-parallel": ("Qwen/Qwen3-30B-A3B-Instruct-2507", RM),
+                    "e2e_ppo_trainer_megatron-moe-expert-parallel": (MOE_DUMMY_SOURCE, RM),
                     "e2e_ppo_trainer_fsdp_vllm": (QWEN_BASE,),
                     "e2e_ppo_trainer_fsdp-qwen3_5-2b": ("Qwen/Qwen3.5-2B",),
                 },
@@ -1237,7 +1238,11 @@ jobs:
                 models.mkdir(parents=True, exist_ok=True)
                 cache = Path(env.get("HF_HUB_CACHE", str(home / ".cache/huggingface/hub")))
                 for rel in JOB_MODELS[workflow][job_id]:
-                    check_model(nas / rel)
+                    # The expert-parallel job initializes random weights from the source config and tokenizer.
+                    dummy = job_id == "e2e_ppo_trainer_megatron-moe-expert-parallel" and rel == MOE_DUMMY_SOURCE
+                    check_model(nas / rel, weights=not dummy)
+                    if dummy:
+                        require_file(nas / rel / "tokenizer.json")
                     link_asset(nas / rel, models / rel)
                     cache_local_repo(nas / rel, rel, cache)
                     print(f"[assets] model preflight passed: {rel}", flush=True)
@@ -1262,10 +1267,6 @@ jobs:
                     require_file(nas / rel / "tokenizer.json")
                     link_asset(nas / rel, models / rel)
                     cache_local_repo(nas / rel, rel, cache)
-                    video = "hf_data/test-videos/space_woaudio.mp4"
-                    source = dataset_asset(nas, "test-videos/space_woaudio.mp4")
-                    require_file(source)
-                    link_asset(source, models / video)
 
 
             def adapt_command(command):

@@ -308,7 +308,7 @@ tqdm==4.68.2
 traitlets==5.15.1
 transferqueue==0.1.12
 transformer-engine==2.18.0+v0.2.0.ppu2.2.0
-transformers==5.24.1
+transformers==5.18.0
 trl==0.27.0
 truststore==0.10.5
 typer==0.25.1
@@ -397,7 +397,7 @@ from importlib.metadata import distribution
 from pathlib import Path
 import textwrap
 transformers = distribution("transformers")
-assert transformers.version == "5.24.1"
+assert transformers.version == "5.18.0"
 p = Path(transformers.locate_file("transformers/integrations/hub_kernels.py"))
 s = p.read_text()
 anchor = "            if is_new_implementation and is_torchdynamo_exporting():"
@@ -481,7 +481,7 @@ expected = {
     "deep-ep": "2.3.0",
     "flash-attn": "2.8.2",
     "flash-linear-attention": "0.5.2",
-    "transformers": "5.24.1",
+    "transformers": "5.18.0",
     "tensordict": "0.14.3",
     "tokenizers": "0.23.3",
     "mkl": "2021.4.0",
