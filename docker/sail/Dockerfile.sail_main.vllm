@@ -63,7 +63,9 @@ for line in lock.read_text().splitlines() + [s for s in base if "ppu2." in s]:
     actual = version(name)
     if actual != expected:
         raise RuntimeError(f"Base image mismatch: {name} {actual} != {expected}")
-    pins[canonicalize_name(name)] = actual
+    # Training needs a newer TileLang than the vLLM inference image.
+    if canonicalize_name(name) != "tilelang":
+        pins[canonicalize_name(name)] = actual
 for name in ("torchvision", "triton", "flash-attn", "flash-attn-3", "deep-ep"):
     assert name in pins, f"Missing PPU pin for {name}"
 lock.write_text("".join(f"{k}=={v}\n" for k, v in sorted(pins.items())))
@@ -93,6 +95,7 @@ fla-core==0.5.2+v0.1.0.ppu2.2.1
 flash-linear-attention==0.5.2+v0.1.0.ppu2.2.1
 megatron-core==0.19.0+v0.1.0.ppu2.2.0
 nvidia-modelopt==0.47.0+v0.1.0.ppu2.2.1
+tilelang==0.1.15+v0.1.0.ppu2.2.1
 torchdata==0.11.0+v0.1.0.ppu2.2.0
 transformer-engine==2.21.0+v0.1.0.ppu2.2.1
 EOF
