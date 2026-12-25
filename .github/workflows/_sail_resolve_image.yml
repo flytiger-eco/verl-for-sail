@@ -169,13 +169,15 @@ jobs:
                   ...context.repo, basehead: `${before}...${testSha}`,
                 });
                 const dockerfile = `docker/sail/Dockerfile.sail_main.${backend}`;
-                requireNewImage = !data.files || data.files.some(({ filename, previous_filename }) =>
-                  [filename, previous_filename].some(path => path && (
-                    path === dockerfile ||
-                    path === '.github/workflows/docker-build-sail-' + backend + '.yml' ||
-                    /^(verl|examples|scripts)\//.test(path) ||
-                    ['pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'Notice.txt', 'uv.lock'].includes(path)
-                  )));
+                // GitHub returns at most 300 files. A full list may hide an image input.
+                requireNewImage = !Array.isArray(data.files) || data.files.length >= 300 ||
+                  data.files.some(({ filename, previous_filename }) =>
+                    [filename, previous_filename].some(path => path && (
+                      path === dockerfile ||
+                      path === '.github/workflows/docker-build-sail-' + backend + '.yml' ||
+                      /^(verl|examples|scripts)\//.test(path) ||
+                      ['pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'Notice.txt', 'uv.lock'].includes(path)
+                    )));
               }
             }
             if (!requireNewImage) {

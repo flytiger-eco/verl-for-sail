@@ -149,7 +149,7 @@ jobs:
               echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
               exit 1
             fi
-            for rel in Qwen/Qwen3-0.6B Qwen/Qwen2.5-1.5B-Instruct Qwen/Qwen3.5-2B; do
+            for rel in Qwen/Qwen3-0.6B Qwen/Qwen2.5-1.5B-Instruct Qwen/Qwen3.5-2B Qwen/Qwen2.5-0.5B-Instruct; do
               if [ ! -f "${NAS_MODELS_ROOT}/${rel}/config.json" ]; then
                 echo "::error::missing NAS model asset: ${NAS_MODELS_ROOT}/${rel}/config.json"
                 exit 1
@@ -172,8 +172,8 @@ jobs:
               tests/workers/rollout/test_vllm_cli_args_on_cpu.py \
               tests/workers/rollout/test_vision_placeholder_tokens_on_cpu.py \
               tests/workers/rollout/test_vllm_pd_disaggregation_on_cpu.py \
-              tests/utils/test_vllm_weight_name_normalization_on_cpu.py::test_update_weights_from_ipc_accumulates_lora_across_buckets \
-              tests/utils/test_vllm_weight_name_normalization_on_cpu.py::test_update_weights_from_ipc_standard_loads_per_bucket
+              tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py \
+              tests/utils/test_vllm_weight_name_normalization_on_cpu.py
             echo "=== prepare gsm8k dataset ==="
             ray stop --force
             python3 examples/data_preprocess/gsm8k.py --local_dataset_path "${HOME}/models/hf_data/gsm8k" --local_dir "${HOME}/data/gsm8k"
@@ -233,6 +233,12 @@ jobs:
               tests/experimental/agent_loop/test_basic_agent_loop.py::test_tool_agent
             echo "=== vLLM server abort ==="
             python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_abort.py -v -s
+            echo "=== vLLM salted external KV cache invalidation ==="
+            ray stop --force
+            python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_prefix_cache_versioning.py -v -s
+            echo "=== vLLM score-centering support ==="
+            ray stop --force
+            python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_topk_support.py -v -s
             echo "[ppu-vllm-sail] vllm test groups passed"
             PPU_VLLM_SAIL_TEST
 
@@ -311,7 +317,7 @@ jobs:
               echo "::error::PPU_NAS_MODELS_ROOT secret is not set; cannot provision ~/models"
               exit 1
             fi
-            for rel in Qwen/Qwen3-VL-2B-Instruct; do
+            for rel in Qwen/Qwen3-VL-2B-Instruct Qwen/Qwen2.5-0.5B-Instruct; do
               if [ ! -f "${NAS_MODELS_ROOT}/${rel}/config.json" ]; then
                 echo "::error::missing NAS model asset: ${NAS_MODELS_ROOT}/${rel}/config.json"
                 exit 1
@@ -324,8 +330,13 @@ jobs:
             ln -s "${NAS_MODELS_ROOT}" "${HOME}/models"
             echo "~/models -> $(readlink "${HOME}/models")"
             echo "=== vLLM ServerAdapter with checkpoint engine (NCCL) ==="
-            ROLLOUT_NAME=vllm python -m pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py
+            ROLLOUT_NAME=vllm python -m pytest -svvv \
+              tests/checkpoint_engine/test_special_server_adapter.py \
+              tests/checkpoint_engine/test_d2h_checkpoint_engine.py
             echo "=== bucketed weight transfer ==="
             python -m pytest -svvv tests/utils/test_bucketed_weight_transfer.py
+            echo "=== vLLM rank-local TP slice bake ==="
+            RANK_LOCAL_TEST_MODEL="${HOME}/models/Qwen/Qwen2.5-0.5B-Instruct" \
+              python -m pytest -svvv tests/workers/rollout/rollout_vllm/test_vllm_rank_local_bake.py
             echo "[ppu-vllm-sail] checkpoint engine test groups passed"
             PPU_VLLM_SAIL_CKPT
