@@ -1,0 +1,202 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: Build verl vLLM Image
+run-name: Build verl vLLM Image at ${{ github.sha }}
+
+on:
+  # Check the full diff in the job. Event path filters only inspect 300 files.
+  pull_request:
+    branches: [main, v0.*]
+  push:
+    branches: [main, v0.*]
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "BASE_IMAGE"
+        required: false
+        default: ""
+      image_tag:
+        description: "ghcr.io/<owner>/verl-for-sail:verl-vllm-main"
+        required: false
+        default: ""
+      push:
+        description: "push GHCR"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build Dockerfile.sail_main.vllm
+    runs-on: ubuntu-latest
+    # Cold builds (base image pull + vLLM source compile) exceed 180 minutes on
+    # hosted runners; allow 360 until the GHA layer cache is warm.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check Sail image inputs
+        id: inputs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: bash .github/scripts/sail_image_inputs.sh vllm
+
+      - name: Free disk space
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+
+      - name: Set up Docker Buildx
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image tag and build args
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
+        id: meta
+        env:
+          INPUT_PUSH: ${{ inputs.push }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_BASE_IMAGE: ${{ inputs.base_image }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Push to GHCR by default; manual runs can disable pushing.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            PUSH="${INPUT_PUSH}"
+          else
+            PUSH="true"
+          fi
+          # Fork PRs have a read-only GITHUB_TOKEN, so build without pushing.
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "${PR_HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]; then
+            PUSH="false"
+          fi
+          echo "push=${PUSH}" >> "${GITHUB_OUTPUT}"
+
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          IMAGE_TAG="${INPUT_IMAGE_TAG}"
+          if [ -z "${IMAGE_TAG}" ]; then
+            IMAGE_NAME="ghcr.io/${OWNER}/verl-for-sail"
+            TIMESTAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+            if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+              # Isolate PR tags from rolling branch tags; head SHA tags prevent stale local image caches.
+              IMAGE_TAG="${IMAGE_NAME}:verl-vllm-${GITHUB_SHA::7}"
+              TAGS="${IMAGE_TAG}"$'\n'"${IMAGE_NAME}:verl-vllm-${TIMESTAMP}"$'\n'"${IMAGE_NAME}:verl-vllm-pr-${PR_NUMBER}"$'\n'"${IMAGE_NAME}:verl-vllm-pr-${PR_NUMBER}-${PR_HEAD_SHA::7}"
+            else
+              # Update rolling tags per branch; replace invalid tag characters in branch names with hyphens.
+              REF_TAG="$(printf '%s' "${GITHUB_REF_NAME}" | sed 's/[^a-zA-Z0-9_.-]/-/g')"
+              IMAGE_TAG="${IMAGE_NAME}:verl-vllm-${REF_TAG}"
+              TAGS="${IMAGE_TAG}"$'\n'"${IMAGE_NAME}:verl-vllm-${TIMESTAMP}"$'\n'"${IMAGE_NAME}:verl-vllm-${GITHUB_SHA::7}"
+            fi
+          else
+            TAGS="${IMAGE_TAG}"
+          fi
+          echo "image_tag=${IMAGE_TAG}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tags<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+          BUILD_ARGS=""
+          if [ -n "${INPUT_BASE_IMAGE}" ]; then
+            BUILD_ARGS="BASE_IMAGE=${INPUT_BASE_IMAGE}"
+          fi
+          {
+            echo "build_args<<EOF"
+            echo "${BUILD_ARGS}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Login to base image registry
+        env:
+          BASE_REGISTRY_USERNAME: ${{ secrets.BASE_REGISTRY_USERNAME }}
+          BASE_REGISTRY_PASSWORD: ${{ secrets.BASE_REGISTRY_PASSWORD }}
+        if: ${{ steps.inputs.outputs.decision == 'build' && env.BASE_REGISTRY_USERNAME != '' && env.BASE_REGISTRY_PASSWORD != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: pkg.flytiger-eco.com
+          username: ${{ env.BASE_REGISTRY_USERNAME }}
+          password: ${{ env.BASE_REGISTRY_PASSWORD }}
+
+      - name: Login to GHCR
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build verl-for-sail vLLM image
+        if: ${{ steps.inputs.outputs.decision == 'build' }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/sail/Dockerfile.sail_main.vllm
+          platforms: linux/amd64
+          load: ${{ steps.meta.outputs.push != 'true' }}
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=verl-main-sail-vllm
+          cache-to: type=gha,scope=verl-main-sail-vllm,mode=max,ignore-error=true
+
+      - name: Record image publication
+        id: publication
+        uses: actions/github-script@v7
+        env:
+          REUSE: ${{ steps.inputs.outputs.decision == 'reuse' }}
+          PUBLISHED: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const published = process.env.PUBLISHED === 'true';
+            const image = published
+              ? `${process.env.IMAGE_TAG.replace(/:[^/]+$/, '')}@${process.env.IMAGE_DIGEST}`
+              : null;
+            fs.writeFileSync(
+              path.join(process.env.RUNNER_TEMP, 'verl-sail-vllm-image-publication.json'),
+              JSON.stringify({ published, image, reuse: process.env.REUSE === 'true' }),
+            );
+
+      - name: Upload image publication
+        uses: actions/upload-artifact@v4
+        with:
+          name: verl-sail-vllm-image-publication-${{ github.run_attempt }}-${{ github.sha }}-${{ steps.inputs.outputs.fingerprint }}
+          path: ${{ runner.temp }}/verl-sail-vllm-image-publication.json
+          if-no-files-found: error
+
+      - name: Show image info
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push != 'true' }}
+        run: |
+          docker images
+          docker inspect "${{ steps.meta.outputs.image_tag }}" --format '{{.Id}} {{.Size}} bytes'
+
+      - name: Show pushed image
+        if: ${{ steps.inputs.outputs.decision == 'build' && steps.meta.outputs.push == 'true' }}
+        run: |
+          echo "Pushed image tags:"
+          echo "${{ steps.meta.outputs.tags }}"

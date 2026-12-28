@@ -1,0 +1,45 @@
+# Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd
+
+name: reward_model_sglang_sail
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, v0.*]
+  pull_request:
+    branches: [main, v0.*]
+    paths:
+      - "verl/**/*.py"
+      - ".github/workflows/reward_model_sglang.yml"
+      - ".github/workflows/reward_model_sglang_sail.yml"
+      - "tests/experimental/reward_loop/**"
+      - "pyproject.toml"
+      - "uv.lock"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  resolve-image:
+    uses: ./.github/workflows/_sail_resolve_image.yml
+    with:
+      backend: sglang
+  reward_model_sglang:
+    needs: resolve-image
+    if: ${{ needs.resolve-image.outputs.exists == 'true' }}
+    uses: ./.github/workflows/_sail_run_job.yml
+    with:
+      workflow: reward_model_sglang.yml
+      job: reward_model_sglang
+      backend: sglang
+      image: ${{ needs.resolve-image.outputs.image }}
+      timeout-minutes: 60
+      job-timeout-minutes: 90
+    secrets:
+      PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+      PPU_NAS_MODELS_ROOT: ${{ secrets.PPU_NAS_MODELS_ROOT }}
