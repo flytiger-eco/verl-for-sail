@@ -238,7 +238,8 @@ jobs:
             python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_prefix_cache_versioning.py -v -s
             echo "=== vLLM score-centering support ==="
             ray stop --force
-            python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_topk_support.py -v -s
+            # The flat and dict logprob checks compare two independent greedy generations.
+            VLLM_BATCH_INVARIANT=1 python -m pytest tests/workers/rollout/rollout_vllm/test_vllm_topk_support.py -v -s
             echo "[ppu-vllm-sail] vllm test groups passed"
             PPU_VLLM_SAIL_TEST
 
